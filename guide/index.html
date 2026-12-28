@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Detour user guide: Map Local, Map Remote and HTTPS on Mac</title>
+<meta name="description" content="How to record traffic on a Mac, read HTTPS requests, map requests to local files or another server, and connect an iPhone to Detour.">
+<meta name="theme-color" content="#1a4fd0">
+<meta name="color-scheme" content="light">
+<link rel="canonical" href="https://whatthehanan.github.io/detour/guide/">
+<link rel="icon" href="/detour/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/detour/images/icon-180.png" sizes="180x180">
+<link rel="describedby" href="/detour/llms.txt">
+<link rel="preload" href="/detour/fonts/overpass.woff2" as="font" type="font/woff2" crossorigin>
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Detour">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Detour user guide: Map Local, Map Remote and HTTPS on Mac">
+<meta property="og:description" content="How to record traffic on a Mac, read HTTPS requests, map requests to local files or another server, and connect an iPhone to Detour.">
+<meta property="og:url" content="https://whatthehanan.github.io/detour/guide/">
+<meta property="og:image" content="https://whatthehanan.github.io/detour/images/card.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Detour, a debugging proxy for the Mac">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Detour user guide: Map Local, Map Remote and HTTPS on Mac">
+<meta name="twitter:description" content="How to record traffic on a Mac, read HTTPS requests, map requests to local files or another server, and connect an iPhone to Detour.">
+<meta name="twitter:image" content="https://whatthehanan.github.io/detour/images/card.png">
+<link rel="stylesheet" href="/detour/assets/styles.c2ff64312223.css">
+<style>@view-transition{navigation:auto}</style>
+</head>
+<body class="reading">
+<a href="#content" class="skip">Skip to content</a><header class="top"><a href="/detour/" class="brand"><img src="/detour/favicon.svg" alt="" width="36" height="36">Detour</a><nav aria-label="Main"><a href="/detour/#features" class="top__wide">Features</a><a href="/detour/guide/">Guide</a><a href="https://github.com/whatthehanan/detour">GitHub</a><a href="/detour/#install" class="top__install">Install</a></nav></header><main id="content" class="guide"><h1 id="using-detour">Using Detour</h1>
+<ul>
+<li><a href="#record-traffic">Record traffic</a></li>
+<li><a href="#read-https-requests">Read HTTPS requests</a></li>
+<li><a href="#find-and-inspect-requests">Find and inspect requests</a></li>
+<li><a href="#repeat-a-request">Repeat a request</a></li>
+<li><a href="#map-local">Map Local</a></li>
+<li><a href="#map-remote">Map Remote</a></li>
+<li><a href="#how-rules-match">How rules match</a></li>
+<li><a href="#phones-and-other-devices">Phones and other devices</a></li>
+<li><a href="#use-it-from-the-terminal">Use it from the terminal</a></li>
+<li><a href="#keyboard-shortcuts">Keyboard shortcuts</a></li>
+<li><a href="#when-something-doesnt-work">When something doesn&#39;t work</a></li>
+<li><a href="#uninstall">Uninstall</a></li>
+</ul>
+<h2 id="record-traffic">Record traffic</h2>
+<p><img src="/detour/images/start-1400.webp" width="1400" height="902" loading="lazy" alt="Detour before the first request, with two steps to get started"></p>
+<p><strong>The whole Mac.</strong> Press <strong>Turn on system proxy</strong>, or use the <strong>System proxy</strong> switch at the top. macOS may ask for your password. Detour saves your current proxy settings first. They come back when you switch it off or quit.</p>
+<p><strong>One app or command.</strong> Leave the system proxy off and set the app&#39;s HTTP proxy to <code>127.0.0.1</code>, port <code>9090</code>. For example:</p>
+<pre><code class="language-bash">curl -x http://127.0.0.1:9090 http://example.com/</code></pre>
+<p><strong>Pause</strong> stops recording while traffic keeps flowing. <strong>Clear</strong> empties the list.</p>
+<p>If your Mac already uses a proxy, for example at work, requests skip that proxy while Detour&#39;s system proxy is on.</p>
+<h2 id="read-https-requests">Read HTTPS requests</h2>
+<p>Encrypted requests show only their host until you set up decryption:</p>
+<ol>
+<li>Open the <strong>HTTPS</strong> page, or press <strong>Set up HTTPS</strong>.</li>
+<li>Press <strong>Trust certificate</strong> and enter your Mac password.</li>
+<li>Switch on <strong>Decrypt HTTPS</strong>. If that switch is what brought you to this page, it goes on by itself.</li>
+</ol>
+<p><img src="/detour/images/https-1400.webp" width="1400" height="902" loading="lazy" alt="The HTTPS page, with the certificate and the decryption switch"></p>
+<p>Detour then answers in the site&#39;s place with a certificate it makes for that site, and opens its own encrypted connection to the real site. The certificate that signs these was made on your Mac.</p>
+<ul>
+<li><strong>Never decrypt these hosts</strong> takes host names separated by commas. <code>*.example.com</code> also covers <code>example.com</code>. Use it for banking, and for apps that stop working while decryption is on.</li>
+<li><strong>Firefox</strong> keeps its own list of certificates. Press <strong>Show in Finder</strong> and import <code>ca.pem</code> in Firefox&#39;s settings.</li>
+<li>When you no longer need decryption, switch it off and press <strong>Stop trusting</strong>.</li>
+</ul>
+<h2 id="find-and-inspect-requests">Find and inspect requests</h2>
+<p>Type in the filter field to search addresses, methods and status codes. The buttons beside it show only failed or mapped requests, or hide encrypted ones. A request counts as failed when there was no reply or the status is 400 or higher.</p>
+<p>Click a request to open it. Switch between <strong>Response</strong> and <strong>Request</strong>, and drag the line above the details to change their height. JSON is laid out, compressed bodies are unpacked, and binary data is shown as hex.</p>
+<p><strong>Copy</strong> puts the address, a <code>curl</code> command or the body on the clipboard. The <code>curl</code> command includes cookies and other secrets from the request, so check it before you share it.</p>
+<h2 id="repeat-a-request">Repeat a request</h2>
+<p>Open a request and press <strong>Repeat</strong>, or press ⌘R. It is sent again with the same headers and body, and the new one appears at the end of the list. Rules apply to it too, so this is a quick way to test one.</p>
+<p>Requests with a body over 4 MB can&#39;t be repeated, because Detour doesn&#39;t keep all of it.</p>
+<h2 id="map-local">Map Local</h2>
+<p>Answers a request with a file or folder on your Mac.</p>
+<table>
+<thead>
+<tr>
+<th>When a request goes to</th>
+<th>Answer with</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>example.com/app.js</code></td>
+<td><code>~/work/app.js</code></td>
+<td>That file</td>
+</tr>
+<tr>
+<td><code>example.com/static/*</code></td>
+<td><code>~/work/static</code></td>
+<td><code>example.com/static/css/a.css</code> gets <code>~/work/static/css/a.css</code></td>
+</tr>
+</tbody>
+</table>
+<p>If the file doesn&#39;t exist, the request goes to the real server. A request can never reach files outside the folder you chose.</p>
+<h2 id="map-remote">Map Remote</h2>
+<p>Sends a request to another address.</p>
+<table>
+<thead>
+<tr>
+<th>When a request goes to</th>
+<th>Send it to</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>api.example.com</code></td>
+<td><code>localhost:3000</code></td>
+<td>The whole site goes to your server</td>
+</tr>
+<tr>
+<td><code>api.example.com/v1/*</code></td>
+<td><code>localhost:3000/v2/*</code></td>
+<td><code>/v1/users?page=2</code> becomes <code>/v2/users?page=2</code></td>
+</tr>
+</tbody>
+</table>
+<p>Without <code>http://</code> or <code>https://</code> in front, the new address keeps the scheme of the request. If your local server has no HTTPS, write <code>http://localhost:3000</code>.</p>
+<h2 id="how-rules-match">How rules match</h2>
+<p><img src="/detour/images/rules-1400.webp" width="1400" height="902" loading="lazy" alt="The Rules page with a finished rule and one that still needs an address"></p>
+<p>Add rules on the <strong>Rules</strong> page, or open a request and press <strong>Map Local</strong> or <strong>Map Remote</strong> to start from it.</p>
+<ul>
+<li><code>*</code> stands for any text. Each <code>*</code> in the new address is filled with what the matching one stood for.</li>
+<li>An address without a path means the whole site.</li>
+<li>Without a scheme, a rule matches both HTTP and HTTPS.</li>
+<li>The query, the part after <code>?</code>, is ignored unless the rule has a <code>?</code> itself. Map Remote passes it along.</li>
+<li>When several rules match, the upper one wins. Use the arrow to move a rule up.</li>
+<li>Rules can only change HTTPS requests while <strong>Decrypt HTTPS</strong> is on.</li>
+</ul>
+<p>An amber switch means a rule is on but unfinished. The text beside it says what is missing.</p>
+<h2 id="phones-and-other-devices">Phones and other devices</h2>
+<p>By default only your own Mac can use Detour. To let devices on your network in, quit Detour and start it from the terminal:</p>
+<pre><code class="language-bash">/Applications/Detour.app/Contents/MacOS/detour --lan</code></pre>
+<ol>
+<li>In the device&#39;s Wi-Fi settings, set the HTTP proxy to your Mac&#39;s IP address and port <code>9090</code>.</li>
+<li>On the device, open <code>http://proxy.setup</code> and install the certificate. On an iPhone, also switch it on under Settings → General → About → Certificate Trust Settings.</li>
+<li>Switch on <strong>Decrypt HTTPS</strong> in Detour.</li>
+</ol>
+<p>While <code>--lan</code> is on, anyone on that network can send traffic through your Mac. Only use it on networks you trust. Remove the proxy and the certificate from the device when you are done.</p>
+<h2 id="use-it-from-the-terminal">Use it from the terminal</h2>
+<p>With Homebrew, the command is <code>detour</code>. Otherwise it is <code>/Applications/Detour.app/Contents/MacOS/detour</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Command or option</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>detour</code></td>
+<td>Opens the window</td>
+</tr>
+<tr>
+<td><code>detour --headless</code></td>
+<td>Runs without a window and prints each request</td>
+</tr>
+<tr>
+<td><code>detour --restore</code></td>
+<td>Puts the Mac&#39;s proxy settings back after a crash</td>
+</tr>
+<tr>
+<td><code>--port N</code></td>
+<td>Listens on another port. The default is 9090</td>
+</tr>
+<tr>
+<td><code>--system</code></td>
+<td>Turns on the system proxy from the start</td>
+</tr>
+<tr>
+<td><code>--lan</code></td>
+<td>Lets other devices on the network in</td>
+</tr>
+<tr>
+<td><code>--decrypt</code>, <code>--no-decrypt</code></td>
+<td>Decrypts HTTPS, or doesn&#39;t, for this run</td>
+</tr>
+</tbody>
+</table>
+<p>Press Ctrl-C to stop it. That also puts your proxy settings back.</p>
+<h2 id="keyboard-shortcuts">Keyboard shortcuts</h2>
+<table>
+<thead>
+<tr>
+<th>Keys</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>⌘1, ⌘2, ⌘3</td>
+<td>Traffic, Rules, HTTPS</td>
+</tr>
+<tr>
+<td>⌘F</td>
+<td>Filter requests</td>
+</tr>
+<tr>
+<td>↑ and ↓</td>
+<td>Previous and next request</td>
+</tr>
+<tr>
+<td>Page Up and Page Down</td>
+<td>Scroll the list</td>
+</tr>
+<tr>
+<td>Escape</td>
+<td>Close the details</td>
+</tr>
+<tr>
+<td>⌘R</td>
+<td>Repeat the open request</td>
+</tr>
+<tr>
+<td>⌘K</td>
+<td>Clear the list</td>
+</tr>
+<tr>
+<td>⌘Q</td>
+<td>Quit, and put the proxy settings back</td>
+</tr>
+</tbody>
+</table>
+<h2 id="when-something-doesnt-work">When something doesn&#39;t work</h2>
+<p><strong>My browser says I&#39;m offline or can&#39;t reach the proxy.</strong> Detour probably stopped without putting your settings back. Open it again, or run <code>detour --restore</code>. You can also switch the proxy off by hand under System Settings → Network → your network → Details → Proxies.</p>
+<p><strong>An app stops working while decryption is on.</strong> It only accepts its own certificate. Add its host to <strong>Never decrypt these hosts</strong>.</p>
+<p><strong>A site stays &quot;Encrypted, not read&quot;.</strong> Either decryption is off, the host is on the list above, or the site or app doesn&#39;t support TLS 1.3 and HTTP/1.1.</p>
+<p><strong>An app doesn&#39;t show up.</strong> It ignores the Mac&#39;s proxy settings, or uses HTTP/3.</p>
+<p><strong>Detour closes right after it opens.</strong> Another program probably uses port 9090. Start Detour from the terminal with <code>--port 9091</code>.</p>
+<h2 id="uninstall">Uninstall</h2>
+<ol>
+<li>On the <strong>HTTPS</strong> page, press <strong>Stop trusting</strong>, then quit Detour.</li>
+<li>Run <code>brew uninstall --cask --zap detour</code>, or delete <code>Detour.app</code> and the folder <code>~/.detour</code>.</li>
+<li>In Keychain Access, delete <strong>Detour CA</strong> if it is still there.</li>
+</ol>
+</main><footer class="foot"><p>Detour is free and open source under the MIT license. The app and this website are both written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p><nav aria-label="More"><a href="https://github.com/whatthehanan/detour">Source code</a><a href="https://github.com/whatthehanan/detour/releases">Releases</a><a href="https://github.com/whatthehanan/detour/issues">Report a bug</a><a href="https://github.com/whatthehanan/detour/blob/main/SECURITY.md">Security</a><a href="/detour/guide/">User guide</a></nav></footer>
+</body>
+</html>

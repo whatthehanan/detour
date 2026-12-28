@@ -1,0 +1,115 @@
+/// Reads the first bytes of a tunnel to learn whether they're TLS, and for which site.
+namespace detour
+
+pub struct Hello {
+    /// The site named in SNI, or the empty string.
+    pub sni: str
+    pub alpn: Vec<str>
+    /// Whether the client can speak TLS 1.3, the only version this proxy can decrypt.
+    pub tls13: bool
+}
+
+pub enum Peeked {
+    NeedMore
+    NotTls
+    Hello(Hello)
+}
+
+const HELLO_MAX: u64 = 65536
+
+/// Joins the handshake bytes of the leading TLS records into `out`. `None` when they aren't
+/// handshake records.
+priv fn join_records(d: [u8], mut out: std.bytes.Bytes) -> Option<()> {
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] != 0x16 { return .None }
+        if at + 5 > d.len() { return .Some(()) }
+        if d[at + 1] != 3 { return .None }
+        let n = d[at + 3].to_u64() * 256 + d[at + 4].to_u64()
+        if n == 0 || n > 16640 { return .None }
+        let end = std.num.min(at + 5 + n, d.len())
+        out.push_bytes(d[at + 5..end])
+        // One whole hello is enough; whatever follows isn't ours to judge.
+        if out.len() >= 4 {
+            let v = out.view_of()
+            let need = v[1].to_u64() * 65536 + v[2].to_u64() * 256 + v[3].to_u64() + 4
+            if out.len() >= need { return .Some(()) }
+        }
+        at = at + 5 + n
+    }
+    .Some(())
+}
+
+priv fn read_names(list: [u8], mut into: Vec<str>) -> Option<()> {
+    let r = std.bytes.Reader.new(list)
+    while !r.is_empty() {
+        let n = r.u8() ?? return .None
+        into.push(std.text.from_utf8_lossy(r.take(n.to_u64()) ?? return .None))
+    }
+    .Some(())
+}
+
+priv fn read_extensions(d: [u8], mut h: Hello) -> Option<()> {
+    let r = std.bytes.Reader.new(d)
+    while !r.is_empty() {
+        let kind = r.u16_be() ?? return .None
+        let n = r.u16_be() ?? return .None
+        let body = r.take(n.to_u64()) ?? return .None
+        let b = std.bytes.Reader.new(body)
+        if kind == 0 {
+            let _ = b.u16_be() ?? return .None
+            let name_type = b.u8() ?? return .None
+            let len = b.u16_be() ?? return .None
+            let name = b.take(len.to_u64()) ?? return .None
+            if name_type == 0 { h.sni = lower(std.text.from_utf8_lossy(name)) }
+        } else if kind == 16 {
+            let _ = b.u16_be() ?? return .None
+            let list = b.take(b.remaining()) ?? return .None
+            read_names(list, mut h.alpn) ?? return .None
+        } else if kind == 43 {
+            let _ = b.u8() ?? return .None
+            while b.remaining() >= 2 {
+                if (b.u16_be() ?? 0) == 0x0304 { h.tls13 = true }
+            }
+        }
+    }
+    .Some(())
+}
+
+priv fn read_hello(d: [u8]) -> Option<Hello> {
+    let r = std.bytes.Reader.new(d)
+    r.skip(2 + 32) ?? return .None
+    let sid = r.u8() ?? return .None
+    r.skip(sid.to_u64()) ?? return .None
+    let suites = r.u16_be() ?? return .None
+    r.skip(suites.to_u64()) ?? return .None
+    let comp = r.u8() ?? return .None
+    r.skip(comp.to_u64()) ?? return .None
+    let h = Hello { sni: "", alpn: [], tls13: false }
+    if r.is_empty() { return .Some(h) }
+    let n = r.u16_be() ?? return .None
+    let ext = r.take(n.to_u64()) ?? return .None
+    read_extensions(ext, mut h) ?? return .None
+    .Some(h)
+}
+
+pub fn peek_hello(d: [u8]) -> Peeked {
+    if d.len() == 0 { return .NeedMore }
+    let hs = std.bytes.Bytes.new()
+    if join_records(d, mut hs).is_none() { return .NotTls }
+    if hs.len() < 4 { return .NeedMore }
+    let v = hs.view_of()
+    if v[0] != 1 { return .NotTls }
+    let need = v[1].to_u64() * 65536 + v[2].to_u64() * 256 + v[3].to_u64()
+    if need > HELLO_MAX { return .NotTls }
+    if v.len() < need + 4 { return .NeedMore }
+    match read_hello(v[4..4 + need]) {
+        .Some(h) => .Hello(h)
+        .None => .NotTls
+    }
+}
+
+/// Whether this hello can be answered with TLS 1.3 and HTTP/1.1.
+pub fn Hello.can_decrypt(h: Hello) -> bool {
+    h.tls13 && (h.alpn.is_empty() || h.alpn.contains("http/1.1"))
+}

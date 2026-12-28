@@ -1,0 +1,547 @@
+/// Draws the window from `App`.
+namespace detour
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+// One meaning per color: blue acts or selects, green is on or fine, amber needs a look, red failed,
+// violet was changed by a rule.
+const ACCENT: u32 = 0x2563eb
+const GREEN: u32 = 0x4ade80
+const ON: u32 = 0x22c55e
+const BLUE: u32 = 0x7ab0ff
+const AMBER: u32 = 0xfbbf24
+const RED: u32 = 0xf87171
+const VIOLET: u32 = 0xc4b5fd
+// Solid shades: the screen blends in linear light, which makes a see-through white much too bright.
+const STRIPE: u32 = 0x161619
+const HOVER: u32 = 0x25252a
+const FACE: u32 = 0x27272c
+const FACE_HOVER: u32 = 0x34343b
+const EDGE: u32 = 0x3a3a42
+const CARD_EDGE: u32 = 0x2a2a30
+const FIELD_EDGE: u32 = 0x4a4a53
+const MARK: u32 = 0x5c5c66
+const PICKED: u32 = 0x1e3a78
+
+const RADIUS: f32 = 6.0
+const SIDE: f32 = 16.0
+const TRACK_W: f32 = 10.0
+const BTN_H: f32 = 28.0
+
+const STATUS_W: f32 = 48.0
+const METHOD_W: f32 = 70.0
+const HOST_W: f32 = 230.0
+const SIZE_W: f32 = 76.0
+const TIME_W: f32 = 64.0
+const GAP: f32 = 12.0
+
+priv fn words(mut v: ui.View<Msg>, size: f32, face: u8, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(c) })
+}
+
+// Controls
+
+@derive(Copy, Eq)
+priv enum Look { Main, Plain, Quiet, Chosen }
+
+/// A button with an optional SF Symbol before its label. An empty label makes an icon button, whose
+/// purpose is then read out from `about`.
+priv fn btn(mut v: ui.View<Msg>, key: str, icon: str, label: str, look: Look, move msg: Msg, off: bool = false, about: str = "") {
+    let t = ui.Theme.dark()
+    let clear = ui.Color.clear()
+    let (bg, hover, edge, fg): (ui.Color, ui.Color, ui.Color, ui.Color) = match look {
+        .Main => (ink(ACCENT), ink(0x3b76f0), clear, ink(0xffffff))
+        .Plain => (ink(FACE), ink(FACE_HOVER), ink(EDGE), t.text)
+        .Quiet => (clear, ink(HOVER), clear, t.muted)
+        .Chosen => (ink(0x1b2f5c), ink(0x233c74), ink(0x3b5fa8), t.text)
+    }
+    let only = label.is_empty()
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if off { bg } else { hover }), border_w: 1.0, border: .Some(edge), radius: RADIUS
+        opacity: if off { 0.4 } else { 1.0 }
+        // An icon looks heavier than text, so its side gets a little less room.
+        pad: ui.Insets { left: if only { 7.0 } else if icon.is_empty() { 11.0 } else { 9.0 }, right: if only { 7.0 } else { 11.0 }, top: 0.0, bottom: 0.0 }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(BTN_H), gap: 5.0, align: .Center, style: st }) { mut v =>
+        if off { let _ = move msg } else { v.on_click(move msg) }
+        v.describe_click_label(if about.is_empty() { label } else { about })
+        if !icon.is_empty() { v.system_symbol("i", icon, 14.0, 12.0, 1, .Color { color: fg }) }
+        if !only { v.text("l", label, words(mut v, 12.5, ui.FACE_MEDIUM, fg)) }
+    }
+}
+
+/// An on/off switch with its label. The whole of it can be clicked. `amber` is for on but not working.
+priv fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg, off: bool = false, amber: bool = false) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style { hover_bg: .Some(ink(FACE)), bg: .Some(ui.Color.clear()), radius: RADIUS, pad: ui.Insets.xy(8.0, 0.0), opacity: if off { 0.5 } else { 1.0 } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(BTN_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        if off { let _ = move msg } else { v.on_click(move msg) }
+        v.describe_click_label(if on { "$label, on" } else { "$label, off" })
+        let rail = v.style(ui.Style { bg: .Some(if !on { ink(MARK) } else if amber { ink(0xd97706) } else { ink(ON) }), radius: 9.0, pad: ui.Insets.all(2.0) })
+        v.row("rail", ui.Box { w: .Fixed(32.0), h: .Fixed(18.0), justify: if on { .End } else { .Start }, style: rail }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(ink(0xffffff)), radius: 7.0 }) })
+        }
+        if !label.is_empty() { v.text("l", label, words(mut v, 12.5, ui.FACE_MEDIUM, t.text)) }
+    }
+}
+
+/// `empty` dims the example text, so it can't pass for something typed.
+priv fn field_style(mut v: ui.View<Msg>, key: str, empty: bool) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    let id = v.scope_id().child(key)
+    v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0), radius: RADIUS, focus_for: id, bg: .Some(ink(0x0b0b0d))
+        color: .Some(if empty { t.muted.with_alpha(0.75) } else { t.text }), caret_ink: .Some(t.text)
+        border_w: 1.0, border: .Some(ink(FIELD_EDGE)), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+}
+
+/// A small colored word, such as "Trusted".
+priv fn pill(mut v: ui.View<Msg>, key: str, text: str, c: u32) {
+    let st = v.style(ui.Style { bg: .Some(ink(under(c))), radius: 9.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: st }) { mut v => v.text("t", text, words(mut v, 11.0, ui.FACE_MEDIUM, ink(c))) }
+}
+
+/// The dark shade that goes under text of color `c`.
+priv fn under(c: u32) -> u32 { if c == GREEN { 0x12331f } else if c == AMBER { 0x3a2b0b } else { 0x2f2850 } }
+
+/// Where the filter field is, so Command-F can reach it.
+pub fn filter_id() -> ui.Id { ui.key("root").child("tools").child("filter") }
+
+/// The rows of a list of equal-height rows to draw when scrolled down by `y`.
+pub fn list_at(count: u64, row: f32, y: f32, view: f32) -> ui.ListAt {
+    if count == 0 { return ui.ListAt.none() }
+    let first = std.num.min((y / row).to_u64(), count - 1)
+    let end = std.num.min(first + (view / row).to_u64() + 2, count)
+    ui.ListAt { first, end, anchor: first, top: first.to_f32() * row - y, sticky: .None, count }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 0x31 }, cmd, .Open(.Traffic))
+    v.key(.Char { ch: 0x32 }, cmd, .Open(.Rules))
+    v.key(.Char { ch: 0x33 }, cmd, .Open(.Https))
+    v.key(.Char { ch: 0x66 }, cmd, .FindKey)
+    if a.page == .Traffic {
+        v.key(.Char { ch: 0x6b }, cmd, .Clear)
+        v.key(.Char { ch: 0x72 }, cmd, .Repeat)
+        v.key(.Escape, ui.Mods {}, .CloseDetail)
+        v.key(.Down, ui.Mods {}, .Step(1))
+        v.key(.Up, ui.Mods {}, .Step(-1))
+        v.key(.PageDown, ui.Mods {}, .ListWheel(a.list_h() - ROW_H))
+        v.key(.PageUp, ui.Mods {}, .ListWheel(ROW_H - a.list_h()))
+    }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        // The strip that macOS puts the window's own buttons on, and that moves the window.
+        let strip = v.style(ui.Style { bg: .Some(t.surface) })
+        v.row("title", ui.Box { h: .Fixed(TITLE_H), align: .Center, justify: .Center, style: strip }) { mut v =>
+            v.text("name", "Detour", words(mut v, 12.5, ui.FACE_SEMIBOLD, t.muted))
+        }
+        draw_bar(a, mut v)
+        if a.banner() { draw_banner(a, mut v) }
+        match a.page {
+            .Traffic => draw_traffic(a, mut v)
+            .Rules => draw_rules(a, mut v)
+            .Https => draw_https(a, mut v)
+        }
+        draw_foot(a, mut v)
+    }
+}
+
+priv fn draw_bar(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: SIDE, right: SIDE - 8.0, top: 0.0, bottom: 8.0 } })
+    v.row("bar", ui.Box { h: .Fixed(BAR_H - 1.0), gap: 6.0, align: .Center, style: bar }) { mut v =>
+        let at: u64 = match a.page { .Traffic => 0, .Rules => 1, .Https => 2 }
+        let on: u64 = 0
+        for r in a.settings.rules { if r.enabled && r.missing().is_empty() { on += 1 } }
+        let rules: str = if on == 0 { "Rules" } else { "Rules ($on)" }
+        ui.kit.segments(mut v, "pages", ["Traffic", rules, "HTTPS"], at, 270.0, .Dark) { i =>
+            Msg.Open(if i == 0 { Page.Traffic } else if i == 1 { Page.Rules } else { Page.Https })
+        }
+        v.space()
+        toggle(mut v, "system", if a.mac.busy { "Working..." } else { "System proxy" }, a.mac.proxy_on, .System, a.mac.busy)
+        toggle(mut v, "decrypt", "Decrypt HTTPS", a.settings.decrypt, .Decrypt, false, !a.mac.trusted)
+    }
+    ui.kit.divider_h(mut v, "bar line", .Dark)
+}
+
+/// A problem, across the window until it is dismissed.
+priv fn draw_banner(a: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ink(0x3a1d1d)), pad: ui.Insets { left: SIDE, right: 8.0, top: 0.0, bottom: 0.0 } })
+    v.row("banner", ui.Box { h: .Fixed(BANNER_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.system_symbol("i", "exclamationmark.triangle.fill", 16.0, 13.0, 1, .Color { color: ink(RED) })
+        v.text_box("t", ui.tokens.fit(a.message, fits(a.w - 120.0, 6.6), .Right), .Fill, .Fixed(17.0), words(mut v, 12.5, ui.FACE_MEDIUM, ink(0xfecaca)))
+        btn(mut v, "x", "xmark", "", .Quiet, .Dismiss, false, "Dismiss")
+    }
+}
+
+/// Characters of average width `each` that fit in `w`.
+priv fn fits(w: f32, each: f32) -> u64 { if w < each * 4.0 { 4 } else { (w / each).to_u64() } }
+
+priv fn draw_foot(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    ui.kit.divider_h(mut v, "foot line", .Dark)
+    let foot = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(SIDE, 0.0) })
+    let dim = words(mut v, 11.5, ui.FACE_REGULAR, t.muted)
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), gap: 8.0, align: .Center, style: foot }) { mut v =>
+        let dot = v.style(ui.Style { bg: .Some(if a.recording { ink(ON) } else { ink(AMBER) }), radius: 3.5 })
+        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+        let where: str = if a.lan { "port ${a.port} on every network" } else { "127.0.0.1:${a.port}" }
+        v.text("where", if a.recording { "Recording on $where" } else { "Recording is paused" }, dim)
+        v.space()
+        if !a.message.is_empty() && !a.alarm {
+            v.text("message", a.message, words(mut v, 11.5, ui.FACE_MEDIUM, t.text))
+            if a.undo.is_some() {
+                let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0) })
+                v.row("undo", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: link }) { mut v =>
+                    v.on_click(.Undo)
+                    v.text("t", "Undo", words(mut v, 11.5, ui.FACE_SEMIBOLD, ink(BLUE)))
+                }
+            }
+        } else if a.page == .Traffic && a.total > 0 {
+            let many = if a.total == 1 { "1 request" } else { "${a.total} requests" }
+            v.text("count", if a.rows.len() == a.total { many } else { "${a.rows.len()} of $many" }, dim)
+        }
+    }
+}
+
+// The request list and the detail pane
+
+priv fn code_color(r: Row, t: ui.Theme) -> ui.Color {
+    if r.failed { return ink(RED) }
+    if r.code.is_empty() { return t.muted }
+    let c = r.code.byte(0)
+    if c == '2' { ink(GREEN) } else if c == '3' { ink(BLUE) } else if c == '4' { ink(AMBER) } else if c == '5' { ink(RED) } else { t.muted }
+}
+
+priv fn draw_traffic(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    if a.total == 0 { draw_start(a, mut v); return }
+    let tools = v.style(ui.Style { pad: ui.Insets.xy(SIDE, 0.0) })
+    v.row("tools", ui.Box { h: .Fixed(TOOLS_H), gap: 6.0, align: .Center, style: tools }) { mut v =>
+        let st = field_style(mut v, "filter", a.filter.is_empty())
+        v.field("filter", "Filter by address, method or status  (⌘F)", a.filter, ui.FieldSpec { w: .Fixed(300.0), h: .Fixed(BTN_H), style: st }) { move s => Msg.Filter(s) }
+        v.spacer("s", .Fixed(4.0), .Fixed(1.0))
+        btn(mut v, "all", "", "All", if a.show == .All { .Chosen } else { .Quiet }, .Show(.All))
+        btn(mut v, "failed", "", "Failed", if a.show == .Failed { .Chosen } else { .Quiet }, .Show(.Failed))
+        btn(mut v, "mapped", "", "Mapped", if a.show == .Mapped { .Chosen } else { .Quiet }, .Show(.Mapped))
+        v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(ink(EDGE)) }) })
+        btn(mut v, "unread", "", "Hide encrypted", if a.hide_unread { .Chosen } else { .Quiet }, .Unread)
+        v.space()
+        btn(mut v, "record", if a.recording { "pause.fill" } else { "record.circle" }, if a.recording { "Pause" } else { "Resume" }, if a.recording { .Plain } else { .Main }, .Record)
+        btn(mut v, "clear", "trash", "Clear", .Plain, .Clear)
+    }
+    let head = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: SIDE, right: SIDE + TRACK_W, top: 0.0, bottom: 0.0 } })
+    let label = words(mut v, 11.0, ui.FACE_MEDIUM, t.muted)
+    let right = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Right), color: .Some(t.muted) })
+    v.row("columns", ui.Box { h: .Fixed(HEAD_H), gap: GAP, align: .Center, style: head }) { mut v =>
+        v.text_box("c", "Status", .Fixed(STATUS_W), .Fixed(16.0), label)
+        v.text_box("m", "Method", .Fixed(METHOD_W), .Fixed(16.0), label)
+        v.text_box("h", "Host", .Fixed(HOST_W), .Fixed(16.0), label)
+        v.text_box("p", "Path", .Fill, .Fixed(16.0), label)
+        v.text_box("s", "Size", .Fixed(SIZE_W), .Fixed(16.0), right)
+        v.text_box("t", "Time", .Fixed(TIME_W), .Fixed(16.0), right)
+    }
+    let view_h = a.list_h()
+    if a.rows.is_empty() {
+        v.col("none", ui.Box { h: .Fixed(view_h), gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", "No request matches", words(mut v, 15.0, ui.FACE_SEMIBOLD, t.text))
+            btn(mut v, "reset", "", "Show all ${a.total}", .Plain, .ResetFilter)
+        }
+    } else {
+        v.row("rows", ui.Box { h: .Fixed(view_h) }) { mut v =>
+            let at = list_at(a.rows.len(), ROW_H, a.list_y, view_h)
+            v.list("list", ui.Box { w: .Fill, h: .Fill }, at) { mut v => for i in at.first..at.end { draw_row(a, a.rows[i], i, mut v) } }
+            thumb(mut v, a.rows.len().to_f32() * ROW_H, a.list_y, view_h, true)
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.ListWheel(dy)), _ => .Pass } }
+    }
+    if a.picked != 0 { draw_detail(a, mut v) }
+}
+
+/// A scroll bar that can be dragged.
+priv fn thumb(mut v: ui.View<Msg>, total: f32, y: f32, view: f32, list: bool) {
+    let t = ui.Theme.dark()
+    let track = v.style(ui.Style { bg: .Some(t.surface) })
+    v.col("track", ui.Box { w: .Fixed(TRACK_W), h: .Fixed(view), style: track }) { mut v =>
+        if total > view {
+            v.on_drag { e =>
+                let at = (e.y - e.rect.y) / view
+                if e.kind == .End || e.kind == .Cancel { .None } else { .Some(if list { Msg.ListTo(at) } else { Msg.DetailTo(at) }) }
+            }
+            let long = std.num.max<f32>(view * view / total, 28.0)
+            v.spacer("above", .Fill, .Fixed((view - long) * y / (total - view)))
+            let st = v.style(ui.Style { bg: .Some(ink(MARK)), radius: 3.0 })
+            v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(long), style: st })
+        }
+    }
+}
+
+/// The first thing people see: how to get requests to show up.
+priv fn draw_start(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title = words(mut v, 18.0, ui.FACE_SEMIBOLD, t.text)
+    let dim = words(mut v, 12.5, ui.FACE_REGULAR, t.muted)
+    v.col("start", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        if !a.recording {
+            v.text("title", "Recording is paused", title)
+            btn(mut v, "resume", "record.circle", "Resume", .Main, .Record)
+            return
+        }
+        v.text("title", if a.mac.proxy_on { "Waiting for requests" } else { "See what your Mac sends" }, title)
+        v.text("sub", if a.mac.proxy_on { "Open a page in your browser and it will show up here." } else { "Two switches to get started. The second one is optional." }, dim)
+        v.spacer("a", .Fixed(1.0), .Fixed(8.0))
+        step(mut v, "one", "1", "Send this Mac's traffic here", "Your own settings come back when you switch this off or quit.", a.mac.proxy_on, if a.mac.busy { "Working..." } else { "Turn on system proxy" }, .System, a.mac.busy, true)
+        step(mut v, "two", "2", "Read encrypted requests", "Without this, HTTPS requests show only their host.", a.settings.decrypt && a.mac.trusted, "Set up HTTPS", .Decrypt, false, a.mac.proxy_on)
+        v.spacer("b", .Fixed(1.0), .Fixed(4.0))
+        v.row("one app", ui.Box { w: .Hug, h: .Fixed(BTN_H), gap: 6.0, align: .Center }) { mut v =>
+            v.text("t", "Only one app? Set its HTTP proxy to 127.0.0.1:${a.port}", dim)
+            btn(mut v, "copy", "doc.on.doc", "Copy", .Quiet, .CopyAddress, false, "Copy the address")
+        }
+    }
+}
+
+priv fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    v.style(ui.Style { bg: .Some(t.surface), radius: 12.0, border_w: 1.0, border: .Some(ink(CARD_EDGE)), pad: ui.Insets.all(14.0) })
+}
+
+/// One numbered step: a tick once `done`, a button until then.
+priv fn step(mut v: ui.View<Msg>, key: str, number: str, title: str, why: str, done: bool, act: str, move msg: Msg, off: bool, main: bool) {
+    let t = ui.Theme.dark()
+    v.row(key, ui.Box { w: .Fixed(640.0), gap: 12.0, align: .Center, style: card_style(mut v) }) { mut v =>
+        let c = if done { ink(GREEN) } else { t.muted }
+        let ring = v.style(ui.Style { bg: .Some(ink(if done { under(GREEN) } else { FACE_HOVER })), radius: 12.0 })
+        v.row("n", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+            if done { v.system_symbol("i", "checkmark", 14.0, 11.0, 2, .Color { color: c }) }
+            else { v.text("t", number, words(mut v, 12.0, ui.FACE_SEMIBOLD, t.text)) }
+        }
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", title, words(mut v, 13.0, ui.FACE_SEMIBOLD, t.text))
+            v.text("why", why, words(mut v, 12.0, ui.FACE_REGULAR, t.muted))
+        }
+        if done { let _ = move msg; pill(mut v, "on", "On", GREEN) }
+        else { btn(mut v, "act", "", act, if main { .Main } else { .Plain }, move msg, off) }
+    }
+}
+
+priv fn draw_row(a: App, r: Row, i: u64, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let here = r.id == a.picked
+    let bg: ui.Color = if here { ink(PICKED) } else if i % 2 == 1 { ink(STRIPE) } else { ui.Color.clear() }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if here { bg } else { ink(HOVER) }), pad: ui.Insets.xy(SIDE, 0.0) })
+    let dim = if here { t.text } else { t.muted }
+    let code = words(mut v, 12.0, ui.FACE_MONO, if here && !r.failed { t.text } else { code_color(r, t) })
+    let mono = words(mut v, 12.0, ui.FACE_MONO, dim)
+    let right = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right), color: .Some(dim) })
+    let main = words(mut v, 12.5, ui.FACE_REGULAR, if r.quiet { dim } else { t.text })
+    v.row_ix(r.id, ui.Box { h: .Fixed(ROW_H), gap: GAP, align: .Center, style: st }) { mut v =>
+        v.on_click(.Pick(r.id))
+        v.text_box("c", r.code, .Fixed(STATUS_W), .Fixed(16.0), code)
+        v.text_box("m", r.method, .Fixed(METHOD_W), .Fixed(16.0), mono)
+        v.text_box("h", ui.tokens.fit(r.host, fits(HOST_W, 6.5), .Middle), .Fixed(HOST_W), .Fixed(17.0), main)
+        v.row("p", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+            if r.mapped { pill(mut v, "map", "Mapped", VIOLET) }
+            if r.quiet { v.system_symbol("lock", "lock.fill", 12.0, 10.0, 1, .Color { color: dim }) }
+            let room = a.w - SIDE * 2.0 - TRACK_W - STATUS_W - METHOD_W - HOST_W - SIZE_W - TIME_W - GAP * 5.0 - (if r.mapped { 72.0 } else { 0.0 })
+            v.text_box("t", ui.tokens.fit(r.path, fits(room, 6.45), .Right), .Fill, .Fixed(17.0), main)
+        }
+        v.text_box("s", r.size, .Fixed(SIZE_W), .Fixed(16.0), right)
+        v.text_box("t", r.time, .Fixed(TIME_W), .Fixed(16.0), right)
+    }
+}
+
+priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let dim = words(mut v, 12.0, ui.FACE_REGULAR, t.muted)
+    let mono = words(mut v, 12.0, ui.FACE_MONO, t.text)
+    let name = words(mut v, 12.0, ui.FACE_MONO, ink(BLUE))
+    let pane = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(SIDE, 0.0) })
+    v.col("detail", ui.Box { h: .Fixed(a.detail_h()), style: pane }) { mut v =>
+        // The edge between the list and this pane can be dragged.
+        ui.kit.divider_h(mut v, "edge line", .Dark)
+        let edge = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(ACCENT)) })
+        v.row("edge", ui.Box { h: .Fixed(7.0), align: .Center, justify: .Center, style: edge }) { mut v =>
+            v.on_drag { e => if e.kind == .Move { .Some(Msg.Split(e.y)) } else { .None } }
+            v.rect("grip", ui.Box { w: .Fixed(36.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(MARK)), radius: 1.5 }) })
+        }
+        v.row("one", ui.Box { h: .Fixed(46.0), gap: 6.0, align: .Center, style: pad }) { mut v =>
+            v.text_box("url", ui.tokens.fit(a.title, fits(a.w - 460.0, 7.6), .Middle), .Fill, .Fixed(18.0), words(mut v, 13.0, ui.FACE_SEMIBOLD, t.text))
+            if !a.tunnel {
+                btn(mut v, "repeat", "arrow.clockwise", "Repeat", .Main, .Repeat, !a.can_repeat)
+                btn(mut v, "local", "doc", "Map Local", .Plain, .MapPicked(.Local))
+                btn(mut v, "remote", "arrow.triangle.branch", "Map Remote", .Plain, .MapPicked(.Remote))
+            }
+            btn(mut v, "close", "xmark", "", .Quiet, .CloseDetail, false, "Close the details")
+        }
+        v.row("two", ui.Box { h: .Fixed(42.0), gap: 4.0, align: .Center, style: pad }) { mut v =>
+            if !a.tunnel {
+                ui.kit.segments(mut v, "side", ["Response", "Request"], if a.response { 0 } else { 1 }, 190.0, .Dark) { i => Msg.Side(i == 0) }
+                v.spacer("s", .Fixed(8.0), .Fixed(1.0))
+            }
+            v.text("summary", a.summary, dim)
+            v.space()
+            v.text("copy", "Copy", dim)
+            btn(mut v, "url", "", "URL", .Plain, .CopyUrl, false, "Copy the URL")
+            if !a.tunnel {
+                btn(mut v, "curl", "", "curl", .Plain, .CopyCurl, false, "Copy as a curl command")
+                btn(mut v, "body", "", "Body", .Plain, .CopyBody, false, "Copy the body")
+                btn(mut v, "save", "square.and.arrow.down", "Save body", .Plain, .SaveBody)
+            }
+        }
+        if !a.note.is_empty() {
+            let strip = v.style(ui.Style { bg: .Some(ink(0x222227)), pad: ui.Insets.xy(SIDE, 0.0) })
+            v.row("note", ui.Box { h: .Fixed(NOTE_H), align: .Center, style: strip }) { mut v =>
+                v.text_box("t", ui.tokens.fit(a.note, fits(a.w - 32.0, 6.4), .Right), .Fill, .Fixed(16.0), words(mut v, 12.0, ui.FACE_MEDIUM, ink(VIOLET)))
+            }
+        }
+        v.spacer("air", .Fill, .Fixed(6.0))
+        let view_h = a.lines_h()
+        if a.tunnel {
+            v.col("shut", ui.Box { h: .Fixed(view_h), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "This request is encrypted, so only its host is known", words(mut v, 13.0, ui.FACE_SEMIBOLD, t.text))
+                if !a.settings.decrypt { btn(mut v, "set", "", "Set up HTTPS", .Main, .Decrypt) }
+            }
+            return
+        }
+        v.row("text", ui.Box { h: .Fixed(view_h) }) { mut v =>
+            let at = list_at(a.lines.len(), LINE_H, a.detail_y, view_h)
+            v.list("lines", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+                for i in at.first..at.end {
+                    v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, style: pad }) { mut v =>
+                        if a.lines[i].header { v.text_box("n", a.lines[i].name, .Fixed(NAME_W), .Fixed(16.0), name) }
+                        v.text_box("l", a.lines[i].text, .Fill, .Fixed(16.0), mono)
+                    }
+                }
+            }
+            thumb(mut v, a.lines.len().to_f32() * LINE_H, a.detail_y, view_h, false)
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.DetailWheel(dy)), _ => .Pass } }
+    }
+}
+
+/// Room beside a page's column, which is centered and at most 860 wide, so a card's button stays near its text.
+priv fn margin(a: App) -> f32 { std.num.max<f32>((a.w - 860.0) / 2.0, 24.0) }
+
+// The rules page
+
+priv fn draw_rules(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let dim = words(mut v, 12.5, ui.FACE_REGULAR, t.muted)
+    v.scroll("rules", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(margin(a), 24.0) }) }) { mut v =>
+        v.col("column", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            v.row("head", ui.Box { gap: 8.0, align: .Center, h: .Fixed(BTN_H) }) { mut v =>
+                v.text("title", "Rules", words(mut v, 18.0, ui.FACE_SEMIBOLD, t.text))
+                v.space()
+                if !a.settings.rules.is_empty() {
+                    btn(mut v, "local", "plus", "Map Local", .Plain, .AddRule(.Local))
+                    btn(mut v, "remote", "plus", "Map Remote", .Plain, .AddRule(.Remote))
+                }
+            }
+            if a.settings.rules.is_empty() {
+                v.text("sub", "A rule changes who answers a request. You can also pick a request in Traffic and make a rule from it.", dim)
+                kind_card(mut v, "a", "doc", "Map Local", "Answer with a file or folder on this Mac. Good for trying a changed script or a made-up reply.", "example.com/app.js   →   ~/work/app.js", "Add rule", .AddRule(.Local))
+                kind_card(mut v, "b", "arrow.triangle.branch", "Map Remote", "Send the request to another address. Good for pointing an app at your own server.", "api.example.com/*   →   localhost:3000/*", "Add rule", .AddRule(.Remote))
+            } else {
+                v.text("sub", "Use * for any text, as in example.com/api/*. When two rules match, the upper one wins.", dim)
+                for i in 0..a.settings.rules.len() { draw_rule(a.settings.rules[i], i, mut v) }
+            }
+        }
+    }
+}
+
+priv fn kind_card(mut v: ui.View<Msg>, key: str, icon: str, title: str, why: str, sample: str, act: str, move msg: Msg) {
+    let t = ui.Theme.dark()
+    v.row(key, ui.Box { gap: 14.0, align: .Center, style: card_style(mut v) }) { mut v =>
+        v.system_symbol("i", icon, 24.0, 18.0, 1, .Color { color: ink(BLUE) })
+        v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("title", title, words(mut v, 13.0, ui.FACE_SEMIBOLD, t.text))
+            v.text("why", why, words(mut v, 12.5, ui.FACE_REGULAR, t.muted))
+            v.text("sample", sample, words(mut v, 12.0, ui.FACE_MONO, t.text))
+        }
+        btn(mut v, "add", "plus", act, .Main, move msg)
+    }
+}
+
+priv fn draw_rule(r: Rule, i: u64, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let label = words(mut v, 11.5, ui.FACE_MEDIUM, t.muted)
+    let local = r.kind == .Local
+    v.col_ix(i, ui.Box { gap: 10.0, style: card_style(mut v) }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+            ui.kit.segments(mut v, "kind", ["Map Local", "Map Remote"], if local { 0 } else { 1 }, 210.0, .Dark) { k => Msg.RuleKind { i, kind: if k == 0 { RuleKind.Local } else { RuleKind.Remote } } }
+            v.spacer("s", .Fixed(6.0), .Fixed(1.0))
+            let missing = r.missing()
+            toggle(mut v, "on", if r.enabled { "On" } else { "Off" }, r.enabled, .RuleOn(i), false, !missing.is_empty())
+            if !missing.is_empty() { v.text("missing", missing, words(mut v, 12.0, ui.FACE_MEDIUM, ink(AMBER))) }
+            v.space()
+            btn(mut v, "up", "arrow.up", "", .Quiet, .RuleUp(i), i == 0, "Move up")
+            btn(mut v, "delete", "trash", "", .Quiet, .RuleDelete(i), false, "Delete this rule")
+        }
+        v.row("ends", ui.Box { gap: 12.0, align: .End }) { mut v =>
+            v.col("left", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "When a request goes to", label)
+                let st = field_style(mut v, "from", r.from.is_empty())
+                v.field("from", "example.com/api/*", r.from, ui.FieldSpec { h: .Fixed(BTN_H), style: st }) { move s => Msg.RuleFrom { i, text: s } }
+            }
+            v.col("right", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", if local { "answer with this file or folder" } else { "send it here instead" }, label)
+                v.row("r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let st = field_style(mut v, "to", r.to.is_empty())
+                    v.field("to", if local { "~/work/api" } else { "localhost:3000/api/*" }, r.to, ui.FieldSpec { h: .Fixed(BTN_H), style: st }) { move s => Msg.RuleTo { i, text: s } }
+                    if local { btn(mut v, "file", "folder", "Choose", .Plain, .RuleFile(i)) }
+                }
+            }
+        }
+    }
+}
+
+// The HTTPS page
+
+priv fn draw_https(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title = words(mut v, 13.0, ui.FACE_SEMIBOLD, t.text)
+    let dim = words(mut v, 12.5, ui.FACE_REGULAR, t.muted)
+    v.scroll("https", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(margin(a), 24.0) }) }) { mut v =>
+        v.col("column", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, h: .Fixed(BTN_H) }) { mut v => v.text("title", "Read HTTPS requests", words(mut v, 18.0, ui.FACE_SEMIBOLD, t.text)) }
+            v.text("why", "To read an encrypted request, this app answers in the site's place with its own certificate. Your Mac has to trust that certificate first.", dim)
+            v.col("cert", ui.Box { gap: 8.0, style: card_style(mut v) }) { mut v =>
+                v.row("h", ui.Box { gap: 8.0, align: .Center, h: .Fixed(BTN_H) }) { mut v =>
+                    v.text_box("n", "1.", .Fixed(12.0), .Fixed(17.0), title)
+                    v.text("t", "Trust the certificate", title)
+                    if a.mac.trusted { pill(mut v, "p", "Trusted", GREEN) } else { pill(mut v, "p", "Not trusted", AMBER) }
+                    v.space()
+                    btn(mut v, "show", "", "Show in Finder", .Quiet, .ShowCa)
+                    if a.mac.trusted { btn(mut v, "untrust", "", "Stop trusting", .Plain, .Untrust, a.mac.busy) }
+                    else { btn(mut v, "trust", "", if a.mac.busy { "Waiting..." } else { "Trust certificate" }, .Main, .Trust, a.mac.busy) }
+                }
+                v.text("d", "macOS asks for your password. The private key was made on this Mac and never leaves it. Firefox keeps its own list, so import the file there.", dim)
+            }
+            v.col("on", ui.Box { gap: 8.0, style: card_style(mut v) }) { mut v =>
+                v.row("h", ui.Box { gap: 8.0, align: .Center, h: .Fixed(BTN_H) }) { mut v =>
+                    v.text_box("n", "2.", .Fixed(12.0), .Fixed(17.0), title)
+                    v.text("t", "Decrypt HTTPS", title)
+                    v.space()
+                    toggle(mut v, "s", if a.settings.decrypt { "On" } else { "Off" }, a.settings.decrypt, .DecryptNow, false, !a.mac.trusted)
+                }
+                v.text("d", if a.settings.decrypt && !a.mac.trusted { "Apps on this Mac will refuse HTTPS until the certificate is trusted." } else { "Switch this off when you are done. Sites that only speak TLS 1.2 keep working but can't be read." },
+                    if a.settings.decrypt && !a.mac.trusted { words(mut v, 12.5, ui.FACE_MEDIUM, ink(AMBER)) } else { dim })
+            }
+            v.col("skip", ui.Box { gap: 8.0, style: card_style(mut v) }) { mut v =>
+                v.text("t", "Never decrypt these hosts", title)
+                v.text("d", "For apps that stop working while decrypting is on. Separate hosts with commas; * stands for any text.", dim)
+                let st = field_style(mut v, "f", a.skip_text.is_empty())
+                v.field("f", "bank.example.com, *.apple.com", a.skip_text, ui.FieldSpec { h: .Fixed(BTN_H), style: st }) { move s => Msg.Skip(s) }
+            }
+            v.col("phone", ui.Box { gap: 8.0, style: card_style(mut v) }) { mut v =>
+                v.text("t", "Phones and other devices", title)
+                v.text("d", if a.lan { "Set the device's HTTP proxy to this Mac's address, port ${a.port}. Then open http://proxy.setup on it to get the certificate." } else { "Start this app with --lan to let other devices in. Then open http://proxy.setup on the device to get the certificate." }, dim)
+            }
+        }
+    }
+}

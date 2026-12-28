@@ -1,0 +1,524 @@
+/// What the window shows and what each click does. Nothing here touches the screen or the system:
+/// work for the outside is left in `todo`.
+namespace detour
+
+@derive(Copy, Eq, Show)
+pub enum Page { Traffic, Rules, Https }
+
+/// Which requests the list shows, on top of the filter text.
+@derive(Copy, Eq, Show)
+pub enum Shown { All, Failed, Mapped }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Tick
+    Sized { w: f32, h: f32 }
+    Open(Page)
+    Record
+    Clear
+    System
+    /// The switch in the bar: leads to the setup steps while the certificate isn't trusted.
+    Decrypt
+    /// The switch on the HTTPS page: always switches.
+    DecryptNow
+    Filter(str)
+    Show(Shown)
+    Unread
+    ResetFilter
+    FindKey
+    Dismiss
+    Undo
+    CopyAddress
+    ListTo(f32)
+    DetailTo(f32)
+    Split(f32)
+    Pick(u64)
+    Step(i64)
+    ListWheel(f32)
+    DetailWheel(f32)
+    Side(bool)
+    CloseDetail
+    Repeat
+    MapPicked(RuleKind)
+    CopyUrl
+    CopyCurl
+    CopyBody
+    SaveBody
+    AddRule(RuleKind)
+    RuleOn(u64)
+    RuleKind { i: u64, kind: RuleKind }
+    RuleFrom { i: u64, text: str }
+    RuleTo { i: u64, text: str }
+    RuleUp(u64)
+    RuleDelete(u64)
+    RuleFile(u64)
+    Skip(str)
+    Trust
+    Untrust
+    ShowCa
+}
+
+/// Work for the outside, done after each turn of the window.
+pub enum Todo {
+    Save
+    Wake
+    Do(Job)
+    Copy(str)
+    ChooseFile(u64)
+    SaveFile { name: str, bytes: Vec<u8> }
+    Reveal
+}
+
+/// One line of the detail pane. Header lines keep their name apart, so values line up.
+@derive(Eq, Show)
+pub struct Line { pub name: str = "", pub text: str, pub header: bool = false }
+
+pub struct Row {
+    pub id: u64
+    pub code: str
+    pub method: str
+    pub host: str
+    pub path: str
+    pub size: str
+    pub time: str
+    pub mapped: bool
+    pub failed: bool
+    pub quiet: bool
+}
+
+pub const ROW_H: f32 = 26.0
+pub const LINE_H: f32 = 18.0
+/// Heights of the fixed parts of the window. The window's own buttons sit in the title strip.
+pub const TITLE_H: f32 = 30.0
+pub const BAR_H: f32 = 48.0
+pub const TOOLS_H: f32 = 44.0
+pub const HEAD_H: f32 = 26.0
+pub const FOOT_H: f32 = 28.0
+pub const BANNER_H: f32 = 40.0
+pub const DETAIL_TOP: f32 = 102.0
+pub const NOTE_H: f32 = 28.0
+/// Width of the header names in the detail pane, and the characters that take.
+pub const NAME_W: f32 = 216.0
+const NAME_COLS: u64 = 28
+const ALL: u64 = 18446744073709551615
+const END: f32 = 1000000000.0
+
+pub struct App {
+    pub page: Page = .Traffic
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    pub settings: Settings
+    pub port: u64
+    pub lan: bool
+    pub recording: bool = true
+    pub mac: MacState = MacState {}
+    pub message: str = ""
+    /// `message` is a problem: it stays, in a banner, until dismissed.
+    pub alarm: bool = false
+    /// `message` offers to bring back the rule that was just deleted.
+    pub undo: Option<Rule> = .None
+    priv undo_at: u64 = 0
+    /// Turns of the poll timer until a passing message goes away.
+    priv ticks: u64 = 0
+    /// Decrypting was asked for before the certificate was trusted.
+    priv want_decrypt: bool = false
+    pub show: Shown = .All
+    pub hide_unread: bool = false
+    /// The detail pane's share of the space under the column titles.
+    pub split: f32 = 0.55
+    pub rows: Vec<Row> = []
+    pub total: u64 = 0
+    pub filter: str = ""
+    pub list_y: f32 = 0.0
+    pub picked: u64 = 0
+    pub response: bool = true
+    pub title: str = ""
+    pub summary: str = ""
+    pub note: str = ""
+    pub can_repeat: bool = false
+    pub tunnel: bool = false
+    pub lines: Vec<Line> = []
+    pub detail_y: f32 = 0.0
+    pub skip_text: str = ""
+    pub todo: Vec<Todo> = []
+    /// Set when something on screen changed outside a message.
+    pub dirty: bool = false
+    priv seen: u64 = ALL
+    /// State of the picked flow when `lines` was made.
+    priv mark: str = ""
+}
+
+pub fn App.new(settings: Settings, port: u64, lan: bool) -> App {
+    let text = std.text.join(settings.skip_hosts, ", ")
+    App { settings: settings.clone(), port, lan, skip_text: text }
+}
+
+pub fn App.banner(a: App) -> bool { a.alarm && !a.message.is_empty() }
+
+/// The space the list and the detail pane share.
+priv fn App.room(a: App) -> f32 {
+    a.h - TITLE_H - BAR_H - TOOLS_H - HEAD_H - FOOT_H - (if a.banner() { BANNER_H } else { 0.0 })
+}
+pub fn App.detail_h(a: App) -> f32 {
+    if a.picked == 0 { return 0.0 }
+    let least = DETAIL_TOP + NOTE_H + LINE_H * 3.0
+    std.num.max<f32>(std.num.min<f32>(a.room() * a.split, a.room() - ROW_H * 3.0), least)
+}
+pub fn App.list_h(a: App) -> f32 { std.num.max<f32>(a.room() - a.detail_h(), ROW_H) }
+pub fn App.lines_h(a: App) -> f32 {
+    std.num.max<f32>(a.detail_h() - DETAIL_TOP - (if a.note.is_empty() { 0.0 } else { NOTE_H }), LINE_H)
+}
+
+/// Shows a message that goes away by itself.
+pub fn App.say(mut a: App, text: str) { a.message = text.clone(); a.alarm = false; a.undo = .None; a.ticks = 30; a.dirty = true }
+/// Shows a problem until it is dismissed.
+pub fn App.warn(mut a: App, text: str) { a.message = text.clone(); a.alarm = true; a.undo = .None; a.ticks = 0; a.dirty = true }
+priv fn App.hush(mut a: App) { a.message = ""; a.alarm = false; a.undo = .None; a.ticks = 0; a.dirty = true }
+
+/// Whether nothing narrows the list.
+pub fn App.unfiltered(a: App) -> bool { a.filter.trim().is_empty() && a.show == .All && !a.hide_unread }
+
+/// Characters of the fixed-width font that fit across the window.
+priv fn App.cols(a: App) -> u64 {
+    let n = (a.w - 44.0) / 7.3
+    if n < 20.0 { 20 } else { n.to_u64() }
+}
+
+priv fn clamp_scroll(y: f32, count: u64, row: f32, view: f32) -> f32 {
+    let most = std.num.max<f32>(count.to_f32() * row - view, 0.0)
+    std.num.max<f32>(std.num.min<f32>(y, most), 0.0)
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1048576 { return "${n / 1024}.${n % 1024 * 10 / 1024} KB" }
+    "${n / 1048576}.${n % 1048576 * 10 / 1048576} MB"
+}
+
+pub fn time_text(ms: u64) -> str {
+    if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" }
+}
+
+priv fn row_of(f: Flow) -> Row {
+    let code: str = match f.state {
+        .Active => if f.status > 0 { "${f.status}" } else { "..." }
+        .Failed => "fail"
+        .Done => if f.tunnel { "-" } else { "${f.status}" }
+    }
+    Row {
+        id: f.id, code, method: f.method.clone(), host: f.host.clone()
+        path: if f.tunnel { "Encrypted, not read" } else { f.path.clone() }
+        size: size_text(f.res_size), time: if f.state == .Active { "" } else { time_text(f.took_ms) }
+        mapped: f.mapped, failed: f.state == .Failed, quiet: f.tunnel
+    }
+}
+
+priv fn shown(f: Flow, needle: str, show: Shown, hide_unread: bool) -> bool {
+    if hide_unread && f.tunnel { return false }
+    if show == .Failed && f.state != .Failed && f.status < 400 { return false }
+    if show == .Mapped && !f.mapped { return false }
+    if needle.is_empty() { return true }
+    if lower(f.url).contains(needle) || lower(f.method) == needle { return true }
+    "${f.status}" == needle
+}
+
+/// Copies what the window needs out of the hub. Cheap when nothing changed.
+pub fn App.refresh(mut a: App, hub: Shared<Mutex<Hub>>) {
+    let needle = lower(a.filter.trim())
+    let show = a.show
+    let hide = a.hide_unread
+    let news = false
+    Shared.with_mutex(hub, { mut h =>
+        if h.mac.rev != a.mac.rev || h.mac.busy != a.mac.busy {
+            news = h.mac.rev != a.mac.rev
+            a.mac = h.mac.clone()
+            a.dirty = true
+        }
+        if h.rev != a.seen {
+            let bottom = a.at_bottom()
+            a.seen = h.rev
+            a.total = h.flows.len()
+            a.rows.clear()
+            for f in h.flows { if shown(f, needle, show, hide) { a.rows.push(row_of(f)) } }
+            if a.picked != 0 && h.index_of(a.picked).is_none() { a.picked = 0 }
+            a.list_y = clamp_scroll(if bottom { END } else { a.list_y }, a.rows.len(), ROW_H, a.list_h())
+            a.read_picked(h)
+            a.dirty = true
+        }
+    })
+    if news {
+        let said = a.mac.message.clone()
+        if a.mac.failed { a.warn(said) } else if !said.is_empty() { a.say(said) } else if a.ticks == 0 && !a.alarm { a.hush() }
+        if a.mac.trusted && a.want_decrypt {
+            a.want_decrypt = false
+            if !a.settings.decrypt { a.settings.decrypt = true; a.apply(hub) }
+            a.say("Certificate trusted. HTTPS requests are now readable.")
+        }
+    }
+}
+
+priv fn App.at_bottom(a: App) -> bool { a.list_y + a.list_h() + 2.0 >= a.rows.len().to_f32() * ROW_H }
+
+/// One side of a request as lines: the first line, the headers, then the body.
+priv fn push_side(mut out: Vec<Line>, head: str, body: [u8], size: u64, cols: u64) {
+    let first = true
+    for raw in head.trim().split("\n") {
+        let line = raw.trim()
+        let at = std.text.find(line, ":") ?? 0
+        if first || at == 0 { out.push(Line { text: line }); first = false; continue }
+        let name = cut(line, 0, at)
+        if at >= NAME_COLS { name = "${cut(line, 0, NAME_COLS - 4)}..." }
+        let parts: Vec<str> = []
+        push_lines(mut parts, line[at + 1..].trim(), if cols > NAME_COLS + 20 { cols - NAME_COLS } else { 20 })
+        for i in 0..parts.len() {
+            out.push(Line { name: if i == 0 { name.clone() } else { "" }, text: parts[i].clone(), header: true })
+        }
+    }
+    let text: Vec<str> = []
+    body_lines(mut text, head, body, size, cols)
+    for t in text { out.push(Line { text: t.clone() }) }
+}
+
+/// Rebuilds the detail pane for the picked flow when it changed.
+priv fn App.read_picked(mut a: App, h: Hub) {
+    let i = h.index_of(a.picked) ?? { a.lines.clear(); a.mark = ""; return }
+    let f = h.flows[i]
+    let cols = a.cols()
+    let mark = "${f.id} ${f.state} ${a.response} $cols ${f.note.len()} ${f.res_head.len()} ${f.req_head.len()} ${f.req_body.len()} ${f.res_body.len()}"
+    if mark == a.mark { return }
+    a.mark = mark
+    a.title = f.url.clone()
+    a.note = f.note.clone()
+    a.tunnel = f.tunnel
+    a.can_repeat = f.replay().is_some()
+    let code: str = if f.status > 0 { "${f.status}" } else if f.state == .Active { "waiting" } else { "no reply" }
+    a.summary = "${f.method}  ·  $code  ·  ${time_text(f.took_ms)}  ·  sent ${size_text(f.req_size)}  ·  received ${size_text(f.res_size)}"
+    let out: Vec<Line> = []
+    if f.tunnel { } else if a.response {
+        if f.res_head.is_empty() { out.push(Line { text: if f.state == .Active { "Waiting for the reply..." } else { "There was no reply." } }) }
+        else {
+            push_side(mut out, f.res_head, f.res_body, f.res_size, cols)
+        }
+    } else {
+        push_side(mut out, f.req_head, f.req_body, f.req_size, cols)
+    }
+    a.lines = move out
+    a.detail_y = clamp_scroll(a.detail_y, a.lines.len(), LINE_H, a.lines_h())
+}
+
+priv fn App.rebuild(mut a: App, hub: Shared<Mutex<Hub>>) {
+    a.mark = ""
+    Shared.with_mutex(hub, { mut h => a.read_picked(h) })
+}
+
+/// Makes the list again after the filter changed.
+priv fn App.relist(mut a: App, hub: Shared<Mutex<Hub>>) {
+    a.seen = ALL
+    a.refresh(hub)
+    // Details of a request that the list no longer shows would only confuse.
+    let listed = false
+    for r in a.rows { if r.id == a.picked { listed = true } }
+    if !listed { a.picked = 0 }
+}
+
+priv fn App.reveal_picked(mut a: App) {
+    for i in 0..a.rows.len() {
+        if a.rows[i].id != a.picked { continue }
+        let top = i.to_f32() * ROW_H
+        if top < a.list_y { a.list_y = top }
+        if top + ROW_H > a.list_y + a.list_h() { a.list_y = top + ROW_H - a.list_h() }
+        a.list_y = clamp_scroll(a.list_y, a.rows.len(), ROW_H, a.list_h())
+        return
+    }
+}
+
+/// Hands the edited settings to the engine and asks for them to be saved.
+priv fn App.apply(mut a: App, hub: Shared<Mutex<Hub>>) {
+    let s = a.settings.clone()
+    Shared.with_mutex(hub, { mut h =>
+        h.settings.decrypt = s.decrypt
+        h.settings.rules = s.rules.clone()
+        h.settings.skip_hosts = s.skip_hosts.clone()
+    })
+    a.todo.push(.Save)
+}
+
+/// Runs `body` on the picked flow, when there is one.
+priv fn with_picked(hub: Shared<Mutex<Hub>>, id: u64, body: |Flow| -> ()) {
+    Shared.with_mutex(hub, { mut h => if h.index_of(id) is .Some(i) { body(h.flows[i]) } })
+}
+
+/// A file name for a saved body, taken from the end of the URL's path.
+pub fn file_name(path: str) -> str {
+    let q = std.text.find(path, "?") ?? path.len()
+    let clean = cut(path, 0, q)
+    let parts = clean.split("/")
+    let last = percent_decode(parts[parts.len() - 1]).replace("/", "_").replace("\n", "_")
+    if last.is_empty() || last.starts_with(".") { "body.txt" } else { last }
+}
+
+pub fn App.update(mut a: App, hub: Shared<Mutex<Hub>>, move msg: Msg) {
+    match move msg {
+        .Tick => {
+            if a.ticks > 0 {
+                a.ticks -= 1
+                if a.ticks == 0 { a.hush() }
+            }
+            a.refresh(hub)
+        }
+        .Sized { w, h } => {
+            let bottom = a.at_bottom()
+            a.w = w
+            a.h = h
+            a.list_y = clamp_scroll(if bottom { END } else { a.list_y }, a.rows.len(), ROW_H, a.list_h())
+            a.rebuild(hub)
+        }
+        .Open(p) => { a.page = p; if !a.alarm { a.hush() } }
+        .Record => {
+            a.recording = !a.recording
+            Shared.with_mutex(hub, { mut h => h.recording = a.recording })
+        }
+        .Clear => {
+            Shared.with_mutex(hub, { mut h => h.clear() })
+            a.picked = 0
+            a.refresh(hub)
+        }
+        .System => {
+            if a.mac.busy { return }
+            a.hush()
+            a.mac.busy = true
+            a.todo.push(.Do(if a.mac.proxy_on { .ProxyOff } else { .ProxyOn }))
+        }
+        .Decrypt => {
+            if !a.settings.decrypt && !a.mac.trusted {
+                a.page = .Https
+                a.want_decrypt = true
+                a.say("Trust the certificate first. Decrypting then switches on by itself.")
+                return
+            }
+            a.update(hub, .DecryptNow)
+        }
+        .DecryptNow => { a.want_decrypt = false; a.settings.decrypt = !a.settings.decrypt; a.apply(hub) }
+        .Show(s) => { a.show = s; a.relist(hub) }
+        .Unread => { a.hide_unread = !a.hide_unread; a.relist(hub) }
+        .ResetFilter => { a.filter = ""; a.show = .All; a.hide_unread = false; a.relist(hub) }
+        .FindKey => a.page = .Traffic
+        .Dismiss => a.hush()
+        .Undo => {
+            if std.mem.replace(mut a.undo, .None) is .Some(rule) {
+                a.settings.rules.insert(std.num.min(a.undo_at, a.settings.rules.len()), rule.clone()) ?? ()
+                a.apply(hub)
+                a.hush()
+            }
+        }
+        .CopyAddress => { a.todo.push(.Copy("127.0.0.1:${a.port}")); a.say("Address copied.") }
+        .ListTo(at) => a.list_y = clamp_scroll(at * a.rows.len().to_f32() * ROW_H - a.list_h() * 0.5, a.rows.len(), ROW_H, a.list_h())
+        .DetailTo(at) => a.detail_y = clamp_scroll(at * a.lines.len().to_f32() * LINE_H - a.lines_h() * 0.5, a.lines.len(), LINE_H, a.lines_h())
+        .Split(y) => {
+            let bottom = a.h - FOOT_H
+            a.split = std.num.max<f32>(std.num.min<f32>((bottom - y) / a.room(), 0.9), 0.1)
+            a.list_y = clamp_scroll(a.list_y, a.rows.len(), ROW_H, a.list_h())
+            a.detail_y = clamp_scroll(a.detail_y, a.lines.len(), LINE_H, a.lines_h())
+        }
+        .Filter(text) => { a.filter = text; a.relist(hub) }
+        .Pick(id) => {
+            let bottom = a.at_bottom() && a.picked == 0
+            a.picked = id
+            a.detail_y = 0.0
+            a.rebuild(hub)
+            if bottom { a.list_y = clamp_scroll(END, a.rows.len(), ROW_H, a.list_h()) }
+            a.reveal_picked()
+        }
+        .Step(by) => {
+            if a.rows.is_empty() || a.page != .Traffic { return }
+            let at: i64 = if by > 0 { -1 } else { a.rows.len().to_i64() }
+            for i in 0..a.rows.len() { if a.rows[i].id == a.picked { at = i.to_i64() } }
+            let to = std.num.max<i64>(std.num.min<i64>(at + by, a.rows.len().to_i64() - 1), 0)
+            let id = a.rows[to.to_u64()].id
+            a.update(hub, .Pick(id))
+        }
+        .ListWheel(dy) => a.list_y = clamp_scroll(a.list_y + dy, a.rows.len(), ROW_H, a.list_h())
+        .DetailWheel(dy) => a.detail_y = clamp_scroll(a.detail_y + dy, a.lines.len(), LINE_H, a.lines_h())
+        .Side(r) => { a.response = r; a.detail_y = 0.0; a.rebuild(hub) }
+        .CloseDetail => {
+            a.picked = 0
+            a.list_y = clamp_scroll(a.list_y, a.rows.len(), ROW_H, a.list_h())
+        }
+        .Repeat => {
+            let queued = false
+            let id = a.picked
+            Shared.with_mutex(hub, { mut h =>
+                if h.index_of(id) is .Some(i) && h.flows[i].replay() is .Some(raw) { h.repeats.push(raw.clone()); queued = true }
+            })
+            if queued { a.todo.push(.Wake); a.say("Request sent again. It is the last one in the list.") }
+            else if id != 0 { a.warn("This request can't be repeated because it wasn't recorded whole.") }
+        }
+        .MapPicked(kind) => {
+            let q = std.text.find(a.title, "?") ?? a.title.len()
+            let from = cut(a.title, 0, q)
+            let to: str = if kind == .Remote { from.clone() } else { "" }
+            a.settings.rules.insert(0, Rule { kind, enabled: true, from, to }) ?? ()
+            a.page = .Rules
+            a.say(if kind == .Remote { "Rule added. Change where the request should go." } else { "Rule added. Choose the file that should answer." })
+            a.apply(hub)
+        }
+        .CopyUrl => { a.todo.push(.Copy(a.title.clone())); a.say("URL copied.") }
+        .CopyCurl => {
+            with_picked(hub, a.picked, { f => a.todo.push(.Copy(f.curl())) })
+            a.say("curl command copied.")
+        }
+        .CopyBody => {
+            let side = a.response
+            with_picked(hub, a.picked, { f =>
+                let b = if side { decoded(f.res_head, f.res_body) } else { decoded(f.req_head, f.req_body) }
+                if b is .Some(raw) { a.todo.push(.Copy(std.text.from_utf8_lossy(raw))) }
+            })
+            a.say("Body copied.")
+        }
+        .SaveBody => {
+            let side = a.response
+            with_picked(hub, a.picked, { f =>
+                let raw: [u8] = if side { f.res_body } else { f.req_body }
+                let bytes = decoded(if side { f.res_head } else { f.req_head }, raw) ?? raw.to_vec()
+                a.todo.push(.SaveFile { name: file_name(f.path), bytes })
+            })
+        }
+        .AddRule(kind) => { a.settings.rules.push(Rule { kind, enabled: true, from: "", to: "" }); a.apply(hub); a.hush() }
+        .RuleOn(i) => { if i < a.settings.rules.len() { a.settings.rules[i].enabled = !a.settings.rules[i].enabled; a.apply(hub) } }
+        .RuleKind { i, kind } => { if i < a.settings.rules.len() { a.settings.rules[i].kind = kind; a.apply(hub) } }
+        .RuleFrom { i, text } => { if i < a.settings.rules.len() { a.settings.rules[i].from = text; a.apply(hub) } }
+        .RuleTo { i, text } => { if i < a.settings.rules.len() { a.settings.rules[i].to = text; a.apply(hub) } }
+        .RuleUp(i) => { if i > 0 && i < a.settings.rules.len() { a.settings.rules.swap(i, i - 1); a.apply(hub) } }
+        .RuleDelete(i) => {
+            if i < a.settings.rules.len() {
+                let gone = a.settings.rules[i].clone()
+                let _ = try a.settings.rules.remove(i)
+                a.apply(hub)
+                a.say("Rule deleted.")
+                a.undo = .Some(gone)
+                a.undo_at = i
+                a.ticks = 60
+            }
+        }
+        .RuleFile(i) => a.todo.push(.ChooseFile(i))
+        .Skip(text) => {
+            let hosts: Vec<str> = []
+            for part in text.replace(" ", ",").split(",") { if !part.trim().is_empty() { hosts.push(part.trim()) } }
+            a.settings.skip_hosts = hosts
+            a.skip_text = text
+            a.apply(hub)
+        }
+        .Trust => { a.say("macOS is asking for your password."); a.mac.busy = true; a.todo.push(.Do(.Trust)) }
+        .Untrust => { a.mac.busy = true; a.todo.push(.Do(.Untrust)) }
+        .ShowCa => a.todo.push(.Reveal)
+    }
+}
+
+/// What still keeps a rule from working, or the empty string.
+pub fn Rule.missing(r: Rule) -> str {
+    if r.from.trim().is_empty() { return "Fill in which requests this rule is for." }
+    if r.to.trim().is_empty() { return if r.kind == .Local { "Choose the file or folder that should answer." } else { "Fill in where the requests should go." } }
+    if r.kind == .Local && r.to.contains("://") { return "Map Local needs a file or folder on this Mac, not a web address." }
+    if r.kind == .Remote && (r.to.trim().starts_with("/") || r.to.trim().starts_with("~")) { return "Map Remote needs a web address, not a file." }
+    ""
+}

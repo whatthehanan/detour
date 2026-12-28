@@ -1,0 +1,1043 @@
+/// The proxy itself: one thread, every socket non-blocking, one readiness queue.
+///
+/// A connection from an app moves through `State`. For HTTPS it is: CONNECT, a look at the first
+/// bytes, a trial TLS connection to the real server, TLS with the app, then ordinary requests.
+/// Whenever HTTPS can't be opened safely, the bytes are passed along unread instead.
+namespace detour
+
+const LISTENER: u64 = 9223372036854775808
+const WAKER: u64 = 9223372036854775809
+/// The address that serves the setup page and certificate through the proxy.
+pub const SETUP_HOST: str = "proxy.setup"
+
+@derive(Copy, Eq, Show)
+priv enum State { Head, Peek, Resolving, Connecting, UpTls, ClientTls, Exchange, Tunnel, Closing, Gone }
+
+/// Why an upstream connection is being made.
+@derive(Copy, Eq)
+priv enum Goal { Request, Probe, Tunnel }
+
+priv linear struct Conn {
+    slot: u64
+    gen: u64
+    client: Link
+    up: Link
+    state: State
+    goal: Goal
+    deadline: u64
+    /// Set once an app opened a tunnel: where it leads, and the name TLS was asked for.
+    tunnel: Option<Url>
+    dial_host: str
+    site: str
+    secured: bool
+    /// Which upstream `up` is connected to.
+    up_key: str
+    up_ready: bool
+    addrs: Vec<std.sys.SocketAddr>
+    flow: u64
+    target: Url
+    method: str
+    out_head: std.bytes.Bytes
+    req: Body
+    res: Body
+    answered: bool
+    /// The proxy answers this one itself.
+    own: bool
+    reused: bool
+    close_after: bool
+    up_close: bool
+    half_client: bool
+    half_up: bool
+}
+
+pub struct DnsJob { pub slot: u64, pub gen: u64, pub host: str }
+pub struct DnsAnswer { pub slot: u64, pub gen: u64, pub addrs: Vec<str>, pub fault: str }
+
+priv linear struct Engine {
+    conns: Vec<Option<Conn>>
+    free: Vec<u64>
+    /// Slots that stopped mid-way only to be fair to the others.
+    again: Vec<u64>
+    poller: std.sys.Poller
+    gen: u64
+    port: u64
+    ca: Ca
+    /// What `~` means in a Map Local rule.
+    home: str
+    servers: Vec<tls.TlsServer>
+    server_ix: Map<str, u64>
+    roots: std.sync.Shared<tls.TrustStore>
+    /// Sites known to work with this proxy's TLS, and sites known not to, with the reason.
+    good: Set<str>
+    bad: Map<str, str>
+}
+
+priv fn no_url() -> Url { Url { tls: false, host: "", port: 0, path: "/" } }
+
+priv fn Conn.new(slot: u64, gen: u64, fd: i32, now: u64) -> Conn {
+    Conn {
+        slot, gen, client: Link.new(fd), up: Link.new(-1), state: .Head, goal: .Request, deadline: now + 120000
+        tunnel: .None, dial_host: "", site: "", secured: false, up_key: "", up_ready: false, addrs: []
+        flow: 0, target: no_url(), method: "", out_head: std.bytes.Bytes.new()
+        req: Body.new(.Empty), res: Body.new(.Empty), answered: false, own: false, reused: false
+        close_after: false, up_close: false, half_client: false, half_up: false
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn Conn.drop_up(mut c: Conn) needs { std.sys.Net } {
+    std.mem.replace(mut c.up, Link.new(-1)).close()
+    c.up_key = ""
+    c.up_ready = false
+}
+
+priv fn Conn.end_flow(mut c: Conn, hub: Shared<Mutex<Hub>>, state: FlowState, note: str) needs { std.sys.Clock } {
+    if c.flow == 0 { return }
+    let id = c.flow
+    let now = std.sys.Clock.now()
+    c.flow = 0
+    Shared.with_mutex(hub, { mut h => h.finish(id, state, note, now) })
+}
+
+/// Opens a flow for `u` and makes it the connection's current one.
+priv fn Conn.begin_flow(mut c: Conn, hub: Shared<Mutex<Hub>>, u: Url, method: str, head: str, tunnel: bool) needs { std.sys.Clock } {
+    let f = Flow {
+        id: 0, at: std.sys.Clock.wall(), started_ns: std.sys.Clock.now(), method: method.clone()
+        url: u.text(), host: u.authority(), path: u.path.clone(), tls: u.tls, tunnel
+        req_head: head.clone(), req_body: std.bytes.Bytes.new(), res_body: std.bytes.Bytes.new()
+    }
+    c.flow = Shared.with_mutex(hub, { mut h => h.begin(f.clone()) })
+}
+
+priv fn Conn.edit_flow(c: Conn, hub: Shared<Mutex<Hub>>, f: (mut Flow) -> ()) {
+    if c.flow == 0 { return }
+    let id = c.flow
+    Shared.with_mutex(hub, { mut h =>
+        if h.index_of(id) is .Some(i) {
+            f(mut h.flows[i])
+            h.rev += 1
+        }
+    })
+}
+
+/// Answers the current request without a server.
+priv fn Conn.respond(mut c: Conn, hub: Shared<Mutex<Hub>>, status: u64, reason: str, ctype: str, body: [u8]) needs { std.sys.Clock } {
+    let bytes = make_response(status, reason, ctype, body, c.close_after, c.method == "HEAD")
+    let head_len = match parse_head(bytes) { .Ready(h) => h.len, _ => bytes.len() }
+    let head = std.text.from_utf8_lossy(bytes.view_range(0, head_len))
+    let kept = std.num.min(body.len(), BODY_KEEP)
+    c.edit_flow(hub, { mut f =>
+        f.status = status
+        f.res_head = head.clone()
+        f.res_body.push_bytes(body[0..kept])
+        f.res_size = body.len()
+    })
+    c.client.write(bytes)
+    c.own = true
+    c.answered = true
+    c.res = Body.new(.Empty)
+    c.state = .Exchange
+    c.deadline = now_ms() + 60000
+}
+
+priv fn page(title: str, text: str) -> str {
+    let t = escape_html(title)
+    let x = escape_html(text)
+    "<!doctype html><meta charset=utf-8><title>$t</title><style>body{font:15px/1.5 -apple-system,sans-serif;max-width:38em;margin:12vh auto;padding:0 1.5em;color:#222}h1{font-size:1.3em}</style><h1>$t</h1><p>$x</p>"
+}
+
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Fails the current request with a page that says why, or drops the connection if part of a real
+/// response already went out.
+priv fn Conn.fail_request(mut c: Conn, hub: Shared<Mutex<Hub>>, why: str) needs { std.sys.Net, std.sys.Clock } {
+    c.drop_up()
+    if c.answered {
+        c.end_flow(hub, .Failed, why)
+        c.state = .Gone
+        return
+    }
+    // What is left of the request body can't be told from the next request reliably enough.
+    c.close_after = true
+    c.respond(hub, 502, "Bad Gateway", "text/html; charset=utf-8", page("The proxy could not load this", why))
+    c.end_flow(hub, .Failed, why)
+}
+
+priv fn setup_page() -> str {
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Detour</title><style>body{font:16px/1.5 -apple-system,sans-serif;max-width:36em;margin:12vh auto;padding:0 1.5em;color:#222}</style><h1>Detour is running</h1><p>To read HTTPS traffic from this device, install and trust <a href='/ca.pem'>the proxy's certificate</a>. Only do this on devices you own.</p>"
+}
+
+priv fn Engine.setup_reply(e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, path: str) needs { std.sys.Clock } {
+    if path == "/ca.pem" {
+        c.respond(hub, 200, "OK", "application/x-x509-ca-cert", tls.cert_pem(e.ca.der))
+    } else {
+        c.respond(hub, 200, "OK", "text/html; charset=utf-8", setup_page())
+    }
+}
+
+/// What the rules say about one request.
+priv enum Verdict {
+    Pass
+    Remote(Url)
+    Local(LocalTarget)
+}
+
+/// Every rule that applies, in order. A Map Local rule whose file is missing gives way to the next.
+priv fn verdicts(hub: Shared<Mutex<Hub>>, u: Url) -> Vec<Verdict> {
+    Shared.with_mutex(hub, { mut h =>
+        let out: Vec<Verdict> = []
+        for r in h.settings.rules {
+            if !r.enabled { continue }
+            match r.kind {
+                .Remote => if r.remote_target(u) is .Some(t) { out.push(.Remote(t.clone())) }
+                .Local => if r.local_target(u) is .Some(t) { out.push(.Local(t.clone())) }
+            }
+        }
+        out
+    })
+}
+
+const MAX_LOCAL: u64 = 268435456
+
+/// Loads the file behind a Map Local rule, or `None` when there is no such file.
+priv fn load_local(t: LocalTarget, home: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let path: str = if t.path == "~" || t.path.starts_with("~/") { "$home${t.path[1..]}" } else { t.path.clone() }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .Dir {
+            if !t.rest.is_empty() { path = std.path.join(path, t.rest); st = std.sys.Fs.stat(path)? }
+            if st.kind is .Dir { path = std.path.join(path, "index.html"); st = std.sys.Fs.stat(path)? }
+        }
+        if !(st.kind is .File) || st.len > MAX_LOCAL { return .None }
+        .Some((path.clone(), std.sys.Fs.read(path)?))
+    } catch { _ => .None }
+}
+
+/// Handles one parsed request head. `raw` is exactly the head's bytes.
+priv fn Engine.on_request(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, h: Head, raw: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    c.method = h.a.clone()
+    c.answered = false
+    c.own = false
+    c.reused = false
+    c.up_close = false
+    c.req = Body.new(.Empty)
+    c.res = Body.new(.Empty)
+    c.close_after = h.lists("connection", "close") || h.lists("proxy-connection", "close") || (h.c == "HTTP/1.0" && !h.lists("connection", "keep-alive"))
+    c.deadline = 0
+    if h.a == "CONNECT" {
+        let dest = split_authority(h.b, 443)
+        if c.tunnel.is_some() || dest.is_none() { c.refuse(hub, "That CONNECT address isn't valid."); return }
+        let (host, port) = dest ?? ("", 0)
+        c.dial_host = host.clone()
+        c.site = host.clone()
+        c.tunnel = .Some(Url { tls: true, host: host.clone(), port, path: "/" })
+        c.client.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+        c.state = .Peek
+        // Some protocols wait for the server to speak first; give up looking after a moment.
+        c.deadline = now_ms() + 2000
+        return
+    }
+    let framing = try { request_framing(h)? } catch { _ => { c.refuse(hub, "The request's length is ambiguous."); return } }
+    let place: Option<Url> = match c.tunnel {
+        .Some(t) => {
+            if h.b.starts_with("/") { .Some(Url { tls: c.secured, host: c.site.clone(), port: t.port, path: h.b.clone() }) } else { parse_url(h.b) }
+        }
+        .None => {
+            if h.b.starts_with("/") { .Some(Url { tls: false, host: SETUP_HOST, port: 80, path: h.b.clone() }) } else { parse_url(h.b) }
+        }
+    }
+    let .Some(u) = place else { c.refuse(hub, "The proxy doesn't understand that address."); return }
+    c.req = Body.new(framing)
+    c.target = u.clone()
+    let to_self = u.port == e.port && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "::1")
+    if u.host == SETUP_HOST || to_self {
+        e.setup_reply(mut c, hub, u.path)
+        return
+    }
+    c.begin_flow(hub, u, h.a, std.text.from_utf8_lossy(raw), false)
+    for v in verdicts(hub, u) {
+        match v {
+            .Local(t) => {
+                if load_local(t, e.home) is .Some(found) {
+                    let kind = std.mime.from_path(found.0) ?? "application/octet-stream"
+                    c.edit_flow(hub, { mut f => f.mapped = true; f.note = "Map Local: ${found.0}" })
+                    c.respond(hub, 200, "OK", kind, found.1)
+                    return
+                }
+                c.edit_flow(hub, { mut f => f.note = "Map Local file not found, loaded from the server: ${t.path}" })
+            }
+            .Remote(t) => {
+                c.target = t.clone()
+                c.edit_flow(hub, { mut f => f.mapped = true; f.note = "Map Remote: ${t.text()}" })
+                break
+            }
+            .Pass => {}
+        }
+    }
+    c.out_head = forward_head(raw, h, c.target)
+    if c.up.is_open() && c.up_key == c.target.key() && c.up.inp.is_empty() {
+        c.reused = true
+        c.send_request()
+        return
+    }
+    let dial: str = if c.tunnel is .Some(_) && c.target.host == c.site { c.dial_host.clone() } else { c.target.host.clone() }
+    e.dial(mut c, hub, jobs, dial, .Request)
+}
+
+priv fn Conn.refuse(mut c: Conn, hub: Shared<Mutex<Hub>>, why: str) needs { std.sys.Clock } {
+    c.close_after = true
+    c.respond(hub, 400, "Bad Request", "text/html; charset=utf-8", page("Bad request", why))
+}
+
+priv fn Conn.send_request(mut c: Conn) {
+    c.up.write(c.out_head)
+    c.answered = false
+    c.state = .Exchange
+    c.deadline = 0
+}
+
+/// Starts connecting to `host`, resolving its name off this thread.
+priv fn Engine.dial(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, host: str, goal: Goal) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    c.drop_up()
+    c.goal = goal
+    c.addrs = []
+    c.state = .Resolving
+    c.deadline = now_ms() + 15000
+    let port = c.target.port.to_u16()
+    let literal = try std.sys.SocketAddr.parse_ip(host, port)
+    if literal is .Ok(a) {
+        c.addrs = [a]
+        e.next_address(mut c, hub, jobs)
+        return
+    }
+    let _ = jobs.try_send(DnsJob { slot: c.slot, gen: c.gen, host: host.clone() })
+}
+
+priv fn Engine.next_address(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    while (try c.addrs.remove(0)).ok() is .Some(a) {
+        c.drop_up()
+        match try std.sys.Net.connect_start(a) {
+            .Ok(.Connected { fd }) => {
+                c.set_up(std.os.into_raw(move fd))
+                e.connected(mut c, hub, jobs)
+                return
+            }
+            .Ok(.InProgress { fd }) => {
+                c.set_up(std.os.into_raw(move fd))
+                c.state = .Connecting
+                c.deadline = now_ms() + 8000
+                return
+            }
+            .Err(_) => {}
+        }
+    }
+    e.dial_failed(mut c, hub, "Could not connect to ${c.target.host} on port ${c.target.port}.")
+}
+
+/// The upstream socket is connected; say hello if it speaks TLS, otherwise carry on.
+priv fn Engine.connected(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.goal == .Tunnel { c.start_tunnel(); return }
+    if !c.target.tls { c.upstream_ready(); return }
+    let made: Result<tls.TlsHandshake, str> = try {
+        let name = try { tls.ServerName.parse(c.target.host)? } catch { _ => fail Fault { text: "that isn't a name TLS can check" } }
+        let client = tls.Client.from_shared(move name, Shared.share(e.roots), ["http/1.1"], [])
+        let seed = try { random32()? } catch { Fault { text } => { client.close(); fail Fault { text } } }
+        let hs = client.handshake(seed, std.sys.Clock.wall())
+        client.close()
+        .Ok(move hs)
+    } catch { Fault { text } => .Err(text) }
+    match move made {
+        .Ok(hs) => {
+            c.up.set_tls(.Client(move hs))
+            c.up.open_records()
+            c.state = .UpTls
+            c.deadline = now_ms() + 10000
+        }
+        .Err(why) => e.up_tls_failed(mut c, hub, jobs, why)
+    }
+}
+
+/// The upstream connection can carry requests.
+priv fn Conn.upstream_ready(mut c: Conn) {
+    c.up_key = c.target.key()
+    c.send_request()
+}
+
+priv fn Engine.dial_failed(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, why: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    match c.goal {
+        // The site is down, but a rule or an error page can still answer inside the tunnel.
+        .Probe => { c.drop_up(); e.start_client_tls(mut c, hub) }
+        .Tunnel => {
+            c.end_flow(hub, .Failed, why)
+            c.state = .Gone
+        }
+        .Request => c.fail_request(hub, why)
+    }
+}
+
+/// TLS with the real server didn't work out. While only probing, that means leaving the site alone.
+priv fn Engine.up_tls_failed(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, why: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.goal == .Probe {
+        let reason = "Not decrypted: ${explain_tls(why)}"
+        e.bad.insert(c.target.key(), reason.clone())
+        e.pass_along(mut c, hub, jobs, reason)
+    } else {
+        c.fail_request(hub, "Secure connection to ${c.target.host} failed: ${explain_tls(why)}")
+    }
+}
+
+/// A short reason in plain words for a TLS failure.
+priv fn explain_tls(why: str) -> str {
+    if why.contains("VersionDowngrade") || why.contains("code: 70") || why.contains("code: 40") || why.contains("Alert(40") || why.contains("Alert(70") {
+        return "the server doesn't offer TLS 1.3"
+    }
+    if why.contains("Cert") { return "the server's certificate isn't trusted ($why)" }
+    if why.contains("NoCommon") || why.contains("HelloRetry") { return "no shared TLS settings ($why)" }
+    why.clone()
+}
+
+/// Gives up on reading a tunnel and connects its two ends directly.
+priv fn Engine.pass_along(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, note: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let u = c.tunnel ?? no_url()
+    let shown = Url { host: c.site.clone(), ..u.clone() }
+    c.target = u.clone()
+    if c.flow == 0 {
+        c.begin_flow(hub, shown, "CONNECT", "", true)
+        c.edit_flow(hub, { mut f => f.note = note.clone() })
+    }
+    let host = c.dial_host.clone()
+    e.dial(mut c, hub, jobs, host, .Tunnel)
+}
+
+priv fn Conn.start_tunnel(mut c: Conn) {
+    c.state = .Tunnel
+    c.deadline = 0
+}
+
+/// Answers the app's TLS hello as the site it asked for.
+priv fn Engine.start_client_tls(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>) needs { std.sys.Clock, std.sys.Random } {
+    let why: str = try {
+        let at = match e.server_ix.get_cloned(c.site) {
+            .Some(i) => i
+            .None => {
+                let s = e.ca.server_for(c.site, std.sys.Clock.wall())?
+                e.servers.push_linear(move s)
+                let i = e.servers.len_linear() - 1
+                e.server_ix.insert(c.site.clone(), i)
+                i
+            }
+        }
+        let hs = e.servers[at].handshake(random32()?)
+        c.client.set_tls(.Server(move hs))
+        std.mem.swap(mut c.client.rx, mut c.client.inp)
+        c.client.open_records()
+        c.state = .ClientTls
+        c.deadline = now_ms() + 15000
+        ""
+    } catch { Fault { text } => text }
+    if !why.is_empty() {
+        c.note_failed_tunnel(hub, why)
+        c.state = .Gone
+    }
+}
+
+priv fn Conn.note_failed_tunnel(mut c: Conn, hub: Shared<Mutex<Hub>>, why: str) needs { std.sys.Clock } {
+    let u = (c.tunnel ?? no_url()).clone()
+    u.host = c.site.clone()
+    c.begin_flow(hub, u, "CONNECT", "", true)
+    c.end_flow(hub, .Failed, why)
+}
+
+const VERBS: [str; 8] = ["GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE "]
+
+/// Looks at the first bytes inside a tunnel and decides what to do with it.
+priv fn Engine.peek(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, timed_out: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let t = c.tunnel ?? no_url()
+    for v in VERBS {
+        if std.bytes.starts_with(c.client.inp, v) {
+            c.state = .Head
+            c.deadline = now_ms() + 120000
+            return true
+        }
+    }
+    match peek_hello(c.client.inp) {
+        .NeedMore => {
+            if !timed_out && !c.client.eof { return false }
+            e.pass_along(mut c, hub, jobs, "Not TLS or HTTP")
+        }
+        .NotTls => {
+            // A verb that has only partly arrived.
+            let n = c.client.inp.len()
+            if !timed_out && n < 8 && VERBS.any({ v => std.bytes.starts_with(v, c.client.inp) }) { return false }
+            e.pass_along(mut c, hub, jobs, "Not TLS or HTTP")
+        }
+        .Hello(h) => {
+            if !h.sni.is_empty() { c.site = h.sni.clone() }
+            c.target = Url { host: c.site.clone(), ..t.clone() }
+            let site = c.site.clone()
+            let port = t.port
+            let (open, skipped, ruled) = Shared.with_mutex(hub, { mut hb =>
+                (hb.settings.decrypt, host_listed(hb.settings.skip_hosts, site), rules_name_host(hb.settings.rules, site, port))
+            })
+            let key = c.target.key()
+            if !open {
+                e.pass_along(mut c, hub, jobs, "Encrypted: HTTPS decryption is off")
+            } else if skipped {
+                e.pass_along(mut c, hub, jobs, "Encrypted: this host is on the skip list")
+            } else if !h.can_decrypt() {
+                let why: str = if h.tls13 { "the app only accepts HTTP/2" } else { "the app doesn't offer TLS 1.3" }
+                e.pass_along(mut c, hub, jobs, "Not decrypted: $why")
+            } else if ruled || e.good.contains(key) {
+                e.start_client_tls(mut c, hub)
+            } else if e.bad.get_cloned(key) is .Some(why) {
+                e.pass_along(mut c, hub, jobs, why)
+            } else {
+                let host = c.dial_host.clone()
+                e.dial(mut c, hub, jobs, host, .Probe)
+            }
+        }
+    }
+    true
+}
+
+/// Advances `c` one step. Returns whether anything moved.
+priv fn Engine.step(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if c.client.broken && c.state != .ClientTls && c.state != .Gone {
+        c.end_flow(hub, if c.state == .Tunnel { .Done } else { .Failed }, if c.state == .Tunnel { "" } else { "The app closed the connection." })
+        c.state = .Gone
+        return true
+    }
+    match c.state {
+        .Head => e.step_head(mut c, hub, jobs)
+        .Peek => e.peek(mut c, hub, jobs, false)
+        .Resolving => false
+        .Connecting => {
+            if !c.up_ready { return false }
+            c.up_ready = false
+            let fd = std.os.from_raw(c.up.fd)
+            let ok = (try std.sys.Net.connect_finish(fd)).is_ok()
+            let _ = std.os.into_raw(move fd)
+            if ok { e.connected(mut c, hub, jobs) } else { e.next_address(mut c, hub, jobs) }
+            true
+        }
+        .UpTls => {
+            if c.up.secured() {
+                if c.goal == .Probe {
+                    e.good.insert(c.target.key())
+                    c.up_key = c.target.key()
+                    e.start_client_tls(mut c, hub)
+                } else {
+                    c.upstream_ready()
+                }
+                return true
+            }
+            if c.up.broken || c.up.eof {
+                let why: str = if c.up.why.is_empty() { "the server closed the connection" } else { c.up.why.clone() }
+                e.up_tls_failed(mut c, hub, jobs, why)
+                return true
+            }
+            false
+        }
+        .ClientTls => {
+            if c.client.secured() {
+                c.secured = true
+                c.state = .Head
+                c.deadline = now_ms() + 120000
+                return true
+            }
+            if c.client.broken || c.client.eof {
+                let _ = c.client.flush()
+                c.note_failed_tunnel(hub, "The app refused the proxy's certificate. Trust it, or add this host to the skip list.")
+                c.state = .Gone
+                return true
+            }
+            false
+        }
+        .Exchange => c.step_exchange(mut e, hub, jobs)
+        .Tunnel => c.step_tunnel(hub)
+        .Closing => {
+            c.client.inp.clear()
+            if c.client.pending() > 0 { return false }
+            if !c.half_client {
+                c.half_client = true
+                c.client.finish_writes()
+                let _ = c.client.flush()
+                c.client.end_writes()
+                c.deadline = now_ms() + 1000
+                return true
+            }
+            if c.client.eof { c.state = .Gone; return true }
+            false
+        }
+        .Gone => false
+    }
+}
+
+priv fn Engine.step_head(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if c.up.fd >= 0 && (!c.up.is_open() || !c.up.inp.is_empty()) { c.drop_up() }
+    let skip: u64 = 0
+    while skip < c.client.inp.len() && (c.client.inp.byte(skip) == '\r' || c.client.inp.byte(skip) == '\n') { skip += 1 }
+    if skip > 0 { c.client.inp.consume(skip) }
+    match parse_head(c.client.inp) {
+        .NeedMore => {
+            if c.client.eof { c.state = .Gone; return true }
+            false
+        }
+        .Bad(why) => { c.refuse(hub, "The proxy can't read this request: $why."); true }
+        .Ready(h) => {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(c.client.inp.view_range(0, h.len))
+            c.client.inp.consume(h.len)
+            e.on_request(mut c, hub, jobs, h, raw)
+            true
+        }
+    }
+}
+
+/// Moves one request and its response along, in whichever direction has something to move.
+priv fn Conn.step_exchange(mut c: Conn, mut e: Engine, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let moved = false
+    if !c.req.done && !c.client.inp.is_empty() && c.up.pending() < HIGH {
+        let id = c.flow
+        let n = Shared.with_mutex(hub, { mut h => h.feed(id, true, mut c.req, c.client.inp) })
+        if c.req.bad {
+            c.end_flow(hub, .Failed, "The request body is malformed.")
+            c.state = .Gone
+            return true
+        }
+        if !c.own { c.up.write(c.client.inp.view_range(0, n)) }
+        c.client.inp.consume(n)
+        moved = moved || n > 0
+    }
+    if !c.req.done && c.client.eof && c.client.inp.is_empty() {
+        c.end_flow(hub, .Failed, "The app closed the connection.")
+        c.state = .Gone
+        return true
+    }
+    if !c.own {
+        if !c.answered && c.read_response_head(hub) { moved = true }
+        if c.state != .Exchange { return true }
+        if c.answered && !c.res.done && !c.up.inp.is_empty() && c.client.pending() < HIGH {
+            let id = c.flow
+            let n = Shared.with_mutex(hub, { mut h => h.feed(id, false, mut c.res, c.up.inp) })
+            if c.res.bad {
+                c.end_flow(hub, .Failed, "The server sent a malformed body.")
+                c.state = .Gone
+                return true
+            }
+            c.client.write(c.up.inp.view_range(0, n))
+            c.up.inp.consume(n)
+            moved = moved || n > 0
+        }
+        if !c.res.done || !c.answered {
+            if (c.up.eof || c.up.broken) && c.up.inp.is_empty() {
+                return c.upstream_ended(mut e, hub, jobs)
+            }
+        }
+    }
+    if c.answered && c.res.done && (c.req.done || c.close_after || !c.own) {
+        // A server may answer without reading the whole request. The leftovers can't be reused.
+        if !c.req.done { c.close_after = true; c.up_close = true }
+        c.end_flow(hub, .Done, "")
+        if c.up_close { c.drop_up() }
+        c.own = false
+        c.answered = false
+        if c.close_after || c.client.fd < 0 { c.state = .Closing; c.deadline = now_ms() + 30000 } else { c.state = .Head; c.deadline = now_ms() + 120000 }
+        return true
+    }
+    moved
+}
+
+/// Handles the upstream side ending in the middle of an exchange.
+priv fn Conn.upstream_ended(mut c: Conn, mut e: Engine, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.answered {
+        if c.res.framing == .UntilClose && c.up.eof && !c.up.broken { c.res.done = true; return true }
+        c.fail_request(hub, "The server closed the connection before the response was complete.")
+        return true
+    }
+    // A kept-alive connection can be closed by the server just as it is reused. Nothing was
+    // answered, and a request without a body can safely be sent again.
+    if c.reused && c.req.framing == .Empty {
+        c.reused = false
+        let dial: str = if c.tunnel is .Some(_) && c.target.host == c.site { c.dial_host.clone() } else { c.target.host.clone() }
+        e.dial(mut c, hub, jobs, dial, .Request)
+        return true
+    }
+    c.fail_request(hub, "The server closed the connection without answering.")
+    true
+}
+
+/// Reads and forwards the response head once it is complete.
+priv fn Conn.read_response_head(mut c: Conn, hub: Shared<Mutex<Hub>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if c.up.inp.is_empty() { return false }
+    match parse_head(c.up.inp) {
+        .NeedMore => false
+        .Bad(why) => { c.fail_request(hub, "The server's answer isn't valid HTTP: $why."); true }
+        .Ready(h) => {
+            let status = std.num.parse_u64(h.b) ?? 0
+            if !h.a.starts_with("HTTP/1.") || status < 100 || status > 999 {
+                c.fail_request(hub, "The server's answer isn't valid HTTP.")
+                return true
+            }
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(c.up.inp.view_range(0, h.len))
+            c.up.inp.consume(h.len)
+            c.client.write(raw)
+            if status < 200 && status != 101 { return true }
+            let text = std.text.from_utf8_lossy(raw)
+            c.edit_flow(hub, { mut f => f.status = status; f.res_head = text.clone() })
+            c.answered = true
+            if status == 101 {
+                c.edit_flow(hub, { mut f => f.note = if f.note.is_empty() { "WebSocket or other upgrade" } else { f.note.clone() } })
+                c.start_tunnel()
+                return true
+            }
+            let framing = response_framing(h, c.method, status) ?? .UntilClose
+            c.res = Body.new(framing)
+            let old = h.a == "HTTP/1.0" && !h.lists("connection", "keep-alive")
+            if framing == .UntilClose || old || h.lists("connection", "close") {
+                c.up_close = true
+                c.close_after = true
+            }
+            true
+        }
+    }
+}
+
+/// Copies bytes both ways, unread.
+priv fn Conn.step_tunnel(mut c: Conn, hub: Shared<Mutex<Hub>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let moved = false
+    let n_up = c.client.inp.len()
+    if n_up > 0 && c.up.pending() < HIGH {
+        c.up.write(c.client.inp)
+        c.client.inp.clear()
+        c.edit_flow(hub, { mut f => f.req_size += n_up })
+        moved = true
+    }
+    let n_down = c.up.inp.len()
+    if n_down > 0 && c.client.pending() < HIGH {
+        c.client.write(c.up.inp)
+        c.up.inp.clear()
+        c.edit_flow(hub, { mut f => f.res_size += n_down })
+        moved = true
+    }
+    if c.client.eof && !c.half_up && c.client.inp.is_empty() && c.up.pending() == 0 {
+        c.half_up = true
+        c.up.finish_writes()
+        let _ = c.up.flush()
+        c.up.end_writes()
+        moved = true
+    }
+    if c.up.eof && !c.half_client && c.up.inp.is_empty() && c.client.pending() == 0 {
+        c.half_client = true
+        c.client.finish_writes()
+        let _ = c.client.flush()
+        c.client.end_writes()
+        moved = true
+    }
+    let over = (c.half_client && c.half_up) || c.up.broken
+    // Once one side is done, don't wait for ever for the other.
+    if (c.half_client || c.half_up) && c.deadline == 0 { c.deadline = now_ms() + 60000 }
+    if over {
+        c.end_flow(hub, .Done, "")
+        c.state = .Gone
+        return true
+    }
+    moved
+}
+
+/// What happens when a state has lasted too long.
+priv fn Engine.on_deadline(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    c.deadline = 0
+    match c.state {
+        .Peek => { let _ = e.peek(mut c, hub, jobs, true) }
+        .Connecting => e.next_address(mut c, hub, jobs)
+        .Resolving => e.dial_failed(mut c, hub, "Looking up ${c.target.host} took too long.")
+        .UpTls => e.up_tls_failed(mut c, hub, jobs, "the server took too long")
+        .Tunnel => { c.end_flow(hub, .Done, ""); c.state = .Gone }
+        .Exchange => { c.end_flow(hub, .Failed, "The app stopped sending."); c.state = .Gone }
+        _ => c.state = .Gone
+    }
+}
+
+/// Runs `c` until it has nothing left to do right now. Returns whether it stopped only for fairness.
+priv fn Engine.drive(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for _ in 0..64u64 {
+        let moved = c.client.pump_in()
+        if c.state != .Connecting && c.up.pump_in() { moved = true }
+        if e.step(mut c, hub, jobs) { moved = true }
+        if c.client.flush() { moved = true }
+        if c.state != .Connecting && c.up.flush() { moved = true }
+        if c.state == .Gone || !moved { return false }
+    }
+    true
+}
+
+/// Tells the poller what this side is waiting for.
+priv fn Engine.watch(mut e: Engine, mut l: Link, token: u64, connecting: bool) needs { std.sys.Poll } {
+    if l.fd < 0 { return }
+    let want: u8 = 0
+    if connecting { want = 2 } else {
+        if l.is_open() && l.inp.len() < HIGH { want |= 1 }
+        if l.pending() > 0 && !l.broken { want |= 2 }
+    }
+    if want == l.watched { return }
+    let t = std.sys.Token { raw: token }
+    if want == 0 {
+        std.sys.Poll.deregister(mut e.poller, l.fd) ?? ()
+    } else {
+        let i = std.sys.Interest.empty()
+        if want & 1 != 0 { i = i.with(.Readable) }
+        if want & 2 != 0 { i = i.with(.Writable) }
+        if l.watched == 0 {
+            std.sys.Poll.register(mut e.poller, l.fd, t, i) ?? ()
+        } else {
+            std.sys.Poll.modify(mut e.poller, l.fd, t, i) ?? ()
+        }
+    }
+    l.watched = want
+}
+
+priv fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { client, up, .. } = move c
+    client.close()
+    up.close()
+}
+
+/// Puts a finished-for-now connection back, or closes it.
+priv fn Engine.settle(mut e: Engine, move c: Conn, again: bool) needs { std.sys.Net, std.sys.Poll } {
+    let slot = c.slot
+    if c.state == .Gone {
+        c.close()
+        e.free.push(slot)
+        return
+    }
+    let connecting = c.state == .Connecting
+    e.watch(mut c.client, slot * 2, false)
+    e.watch(mut c.up, slot * 2 + 1, connecting)
+    if again { e.again.push(slot) }
+    e.put(slot, move c)
+}
+
+priv fn Engine.put(mut e: Engine, slot: u64, move c: Conn) needs { std.sys.Net } {
+    if std.mem.replace(mut e.conns[slot], .Some(move c)) is .Some(old) { old.close() }
+}
+
+priv fn Engine.take(mut e: Engine, slot: u64) -> Option<Conn> {
+    if slot >= e.conns.len_linear() { return .None }
+    std.mem.replace(mut e.conns[slot], .None)
+}
+
+/// A place for a new connection on `fd`, or on nothing for a repeated request.
+priv fn Engine.open_conn(mut e: Engine, fd: i32) -> Conn needs { std.sys.Clock } {
+    e.gen += 1
+    let slot: u64 = match try e.free.pop() {
+        .Ok(s) => s
+        .Err(_) => { e.conns.push_linear(.None); e.conns.len_linear() - 1 }
+    }
+    Conn.new(slot, e.gen, fd, now_ms())
+}
+
+/// Looks names up for the event loop, which must never wait.
+priv fn dns_worker(jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsAnswer>, waker: std.sys.Waker) needs { std.sys.Dns } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let a = try {
+            DnsAnswer { slot: job.slot, gen: job.gen, addrs: std.sys.Dns.resolve(job.host)?, fault: "" }
+        } catch { _ => DnsAnswer { slot: job.slot, gen: job.gen, addrs: [], fault: "The name ${job.host} could not be found." } }
+        let _ = answers.try_send(move a)
+        waker.wake()
+        continue
+    }
+}
+
+priv fn Engine.on_dns(mut e: Engine, mut c: Conn, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, a: DnsAnswer) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if c.gen != a.gen || c.state != .Resolving { return }
+    if a.addrs.is_empty() { e.dial_failed(mut c, hub, a.fault); return }
+    let port = c.target.port.to_u16()
+    // IPv4 first: a broken IPv6 route is far more common than a broken IPv4 one.
+    let v4: Vec<std.sys.SocketAddr> = []
+    let v6: Vec<std.sys.SocketAddr> = []
+    for text in a.addrs {
+        if (try std.sys.SocketAddr.parse_ip(text, port)) is .Ok(s) {
+            if s is .V4 { .. } { v4.push(s) } else { v6.push(s) }
+        }
+    }
+    for s in v6 { v4.push(s) }
+    c.addrs = v4
+    e.next_address(mut c, hub, jobs)
+}
+
+/// Drives the connection in `slot`, if there still is one.
+priv fn Engine.visit(mut e: Engine, slot: u64, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, up_ready: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(c) = e.take(slot) else { return }
+    if up_ready { c.up_ready = true }
+    let again = e.drive(mut c, hub, jobs)
+    e.settle(move c, again)
+}
+
+priv fn Engine.accept_all(mut e: Engine, listener: std.os.Fd, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for _ in 0..64u64 {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let c = e.open_conn(std.os.into_raw(move fd))
+                let again = e.drive(mut c, hub, jobs)
+                e.settle(move c, again)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn Engine.sweep(mut e: Engine, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let now = now_ms()
+    for slot in 0..e.conns.len_linear() {
+        let .Some(c) = e.take(slot) else { continue }
+        if c.deadline == 0 || now < c.deadline { e.put(slot, move c); continue }
+        e.on_deadline(mut c, hub, jobs)
+        let again = e.drive(mut c, hub, jobs)
+        e.settle(move c, again)
+    }
+}
+
+priv fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll } {
+    let Engine { conns, servers, roots, poller, .. } = move e
+    for c in move conns { if move c is .Some(x) { x.close() } }
+    for s in move servers { s.close() }
+    Shared.release(move roots)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// What `Engine.run` needs to start.
+pub linear struct Start {
+    pub listener: std.os.Fd
+    pub poller: std.sys.Poller
+    pub waker: std.sys.Waker
+    pub port: u64
+    pub ca: Ca
+    pub roots: tls.TrustStore
+}
+
+/// Binds the proxy's port. Do this before promising anyone the proxy is there.
+pub fn prepare(port: u64, lan: bool, move ca: Ca) -> Start needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots } fails { Fault } {
+    let roots = try { tls.TrustStore.system()? } catch { e => fail Fault { text: "could not read the system's trusted certificates: $e" } }
+    let addr = if lan { std.sys.SocketAddr.unspecified(port.to_u16()) } else { std.sys.SocketAddr.localhost(port.to_u16()) }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch {
+        e => fail Fault { text: "port $port is not available: $e" }
+    }
+    let bound: Result<(std.sys.Poller, std.sys.Waker, u16), str> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let at = std.sys.Net.local_port(listener)?
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.Token { raw: WAKER })?
+        .Ok((move poller, move waker, at))
+    } catch { e => .Err("$e") }
+    match move bound {
+        .Ok((poller, waker, at)) => Start { listener: move listener, poller: move poller, waker: move waker, port: at.to_u64(), ca, roots }
+        .Err(text) => {
+            std.sys.Net.close_quiet(move listener)
+            fail Fault { text }
+        }
+    }
+}
+
+/// Runs the proxy until `hub.stop` is set and the waker rings.
+pub fn run(move start: Start, hub: Shared<Mutex<Hub>>, home: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks } {
+    let Start { listener, poller, waker, port, ca, roots } = move start
+    let jobs = std.sync.Channel.new<DnsJob>(0)
+    let answers = std.sync.Channel.new<DnsAnswer>(0)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4u64 { workers.push_linear(fork { dns_worker(jobs, answers, waker) }) }
+        let e = Engine {
+            conns: Vec.new_linear<Option<Conn>>(), free: [], again: [], poller: move poller, gen: 0, port, ca, home: home.clone()
+            servers: Vec.new_linear<tls.TlsServer>(), server_ix: Map.new(), roots: Shared.new(move roots)
+            good: Set.new(), bad: Map.new()
+        }
+        e.serve(listener, hub, jobs, answers)
+        e.close()
+        std.sync.Channel.close(jobs)
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    waker.release()
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn Engine.serve(mut e: Engine, listener: std.os.Fd, hub: Shared<Mutex<Hub>>, jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsAnswer>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let raw_listener = listener.borrow()
+    std.sys.Poll.register_fd(mut e.poller, raw_listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) ?? ()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let swept = now_ms()
+    loop {
+        let wait_ns: u64 = if e.again.is_empty() { 500000000 } else { 0 }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut e.poller, mut ready, .Some(wait_ns)) ?? 0
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER { e.accept_all(listener, hub, jobs) }
+            else if ev.token.raw != WAKER { e.visit(ev.token.raw / 2, hub, jobs, ev.token.raw % 2 == 1) }
+        }
+        let again = std.mem.replace(mut e.again, [])
+        for slot in again { e.visit(slot, hub, jobs, false) }
+        while answers.try_recv() is .Ok(a) {
+            let .Some(c) = e.take(a.slot) else { continue }
+            e.on_dns(mut c, hub, jobs, a)
+            let more = e.drive(mut c, hub, jobs)
+            e.settle(move c, more)
+        }
+        let (stop, repeats) = Shared.with_mutex(hub, { mut h => (h.stop, std.mem.replace(mut h.repeats, [])) })
+        if stop { break }
+        for r in repeats {
+            let c = e.open_conn(-1)
+            c.client.inp.push_bytes(r)
+            let more = e.drive(mut c, hub, jobs)
+            e.settle(move c, more)
+        }
+        if now_ms() - swept >= 500 {
+            swept = now_ms()
+            e.sweep(hub, jobs)
+        }
+        continue
+    }
+}
+
+priv fn Conn.set_up(mut c: Conn, fd: i32) needs { std.sys.Net } {
+    std.mem.replace(mut c.up, Link.new(fd)).close()
+}
+
+/// How starting went: the port in use and the bell that wakes the proxy, or why it couldn't start.
+pub linear enum Started {
+    Ready { port: u64, waker: std.sys.Waker }
+    Refused { text: str }
+}
+
+/// The whole life of the proxy on its own thread. Sends one `Started`, then serves.
+pub fn engine_main(hub: Shared<Mutex<Hub>>, ca: Ca, home: str, port: u64, lan: bool, out: std.sync.Channel<Started>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    match move try prepare(port, lan, ca.clone()) {
+        .Ok(start) => {
+            announce(out, Started.Ready { port: start.port, waker: start.waker.share() })
+            run(move start, hub, home)
+        }
+        .Err(Fault { text }) => { announce(out, Started.Refused { text }) }
+    }
+}
+
+pub fn Started.discard(move s: Started) {
+    match move s {
+        .Ready { waker, .. } => waker.release()
+        .Refused { .. } => {}
+    }
+}
+
+priv fn announce(out: std.sync.Channel<Started>, move s: Started) {
+    match move out.send(move s) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => item.discard()
+        .Err(.Full { item }) => item.discard()
+    }
+}

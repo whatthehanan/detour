@@ -1,0 +1,200 @@
+/// The Mac's own settings: its web proxy and the trust of our certificate. Everything goes through
+/// the tools that come with macOS, `networksetup` and `security`.
+namespace detour
+
+/// One network service's web proxy, as `networksetup` reports it.
+@derive(Eq, Show, std.Json)
+pub struct WebProxy {
+    pub on: bool = false
+    pub server: str = ""
+    pub port: u64 = 0
+    /// It signs in with a password, which can't be read back and so can't be restored.
+    pub password: bool = false
+}
+
+/// What one network service was set to before this app changed it.
+@derive(Eq, Show, std.Json)
+pub struct SavedService {
+    pub name: str
+    pub web: WebProxy
+    pub secure: WebProxy
+    /// An automatic proxy script (PAC) was in use.
+    pub script: bool
+}
+
+/// The restore file: the port this app pointed the Mac at, and what was there before.
+@derive(Eq, Show, std.Json)
+pub struct SavedProxy { pub port: u64, pub services: Vec<SavedService> }
+
+/// Names of the enabled services in `networksetup -listallnetworkservices` output. The first line
+/// is an explanation, and a `*` marks a disabled service.
+pub fn parse_services(out: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let first = true
+    for line in out.split("\n") {
+        let name = line.trim()
+        if first { first = false; continue }
+        if name.is_empty() || name.starts_with("*") { continue }
+        names.push(name)
+    }
+    names
+}
+
+pub fn parse_web_proxy(out: str) -> WebProxy {
+    let p = WebProxy {}
+    for line in out.split("\n") {
+        let colon = std.text.find(line, ":") ?? continue
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..].trim()
+        if name == "Enabled" { p.on = value == "Yes" }
+        else if name == "Server" { p.server = value }
+        else if name == "Port" { p.port = std.num.parse_u64(value) ?? 0 }
+        else if name == "Authenticated Proxy Enabled" { p.password = value == "1" }
+    }
+    p
+}
+
+priv fn tool(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.Command {
+        program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: seconds * 1000000000
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail Fault { text: "could not run $program: $e" } }
+    if out.timed_out { fail Fault { text: "$program took too long" } }
+    if out.status is .Code { code } && code == 0 { return out.stdout }
+    let said = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+    fail Fault { text: if said.is_empty() { "$program failed" } else { said } }
+}
+
+priv fn network(args: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
+    let out = tool("networksetup", args, 20)?
+    // Some failures still exit with zero.
+    if out.contains("** Error") || out.contains("requires admin") { fail Fault { text: out.trim() } }
+    out
+}
+
+priv fn network_set(args: Vec<str>) needs { std.sys.Process } fails { Fault } { let _ = network(args)? }
+
+priv fn read_service(name: str) -> SavedService needs { std.sys.Process } fails { Fault } {
+    let auto = network(["-getautoproxyurl", name.clone()])?
+    SavedService {
+        name: name.clone()
+        web: parse_web_proxy(network(["-getwebproxy", name.clone()])?)
+        secure: parse_web_proxy(network(["-getsecurewebproxy", name.clone()])?)
+        script: parse_web_proxy(auto).on
+    }
+}
+
+/// Points every enabled network service at this proxy. What was there before is saved first, so
+/// a crash can't lose it. Returns a note when the Mac already used another proxy.
+pub fn system_proxy_on(home: Home, port: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { Fault } {
+    let names = parse_services(network(["-listallnetworkservices"])?)
+    if names.is_empty() { fail Fault { text: "This Mac has no active network service." } }
+    let saved = SavedProxy { port, services: [] }
+    let other: str = ""
+    for name in names {
+        let s = read_service(name)?
+        if (s.web.on && s.web.password) || (s.secure.on && s.secure.password) {
+            fail Fault { text: "$name uses a proxy with a password. macOS would not let this app put it back, so nothing was changed." }
+        }
+        if s.web.on { other = "${s.web.server}:${s.web.port}" }
+        else if s.secure.on { other = "${s.secure.server}:${s.secure.port}" }
+        else if s.script { other = "an automatic proxy script" }
+        saved.services.push(move s)
+    }
+    try { std.sys.Fs.write_atomic(home.restore(), std.bytes.of_str(std.json.encode(saved)))? } catch {
+        e => fail Fault { text: "could not save the current proxy settings, so nothing was changed: $e" }
+    }
+    let at = "$port"
+    for s in saved.services {
+        try {
+            network_set(["-setwebproxy", s.name.clone(), "127.0.0.1", at.clone()])?
+            network_set(["-setsecurewebproxy", s.name.clone(), "127.0.0.1", at.clone()])?
+            if s.script { network_set(["-setautoproxystate", s.name.clone(), "off"])? }
+        } catch { Fault { text } => {
+            // Half on is worse than off.
+            let _ = try system_proxy_off(home)
+            fail Fault { text }
+        } }
+    }
+    if other.is_empty() { "" } else { "This Mac was using $other. Requests now skip it until you switch the system proxy off." }
+}
+
+priv fn put_back(name: str, set: str, state: str, now: WebProxy, before: WebProxy, port: u64) needs { std.sys.Process } fails { Fault } {
+    // Someone changed it since: leave their choice alone.
+    if !(now.on && now.server == "127.0.0.1" && now.port == port) { return }
+    if !before.server.is_empty() && before.port > 0 {
+        network_set([set.clone(), name.clone(), before.server.clone(), "${before.port}"])?
+    }
+    if !before.on || before.server.is_empty() { network_set([state.clone(), name.clone(), "off"])? }
+}
+
+/// Puts the Mac's proxy settings back as they were. Does nothing when there is nothing to restore.
+pub fn system_proxy_off(home: Home) -> bool needs { std.sys.Process, std.sys.Fs } fails { Fault } {
+    let path = home.restore()
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let text = std.sys.Fs.read_text(path) ?? fail Fault { text: "could not read $path" }
+    let saved = std.json.decode<SavedProxy>(text) ?? fail Fault { text: "$path is damaged. Switch the proxy off in System Settings, Network, then delete it." }
+    let failed: str = ""
+    for s in saved.services {
+        try {
+            let now = read_service(s.name)?
+            put_back(s.name, "-setwebproxy", "-setwebproxystate", now.web, s.web, saved.port)?
+            put_back(s.name, "-setsecurewebproxy", "-setsecurewebproxystate", now.secure, s.secure, saved.port)?
+            if s.script { network_set(["-setautoproxystate", s.name.clone(), "on"])? }
+        } catch { Fault { text } => failed = "${s.name}: $text" }
+    }
+    // Keep the file after a failure, so the next try can finish the job.
+    if !failed.is_empty() { fail Fault { text: "could not restore the proxy settings of $failed" } }
+    try { std.sys.Fs.remove(path)? } catch { e => fail Fault { text: "could not delete $path: $e" } }
+    true
+}
+
+/// The port of a system proxy that an earlier run left on, or `None`.
+pub fn left_on(home: Home) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(home.restore()) ?? return .None
+    let saved = std.json.decode<SavedProxy>(text) ?? return .None
+    .Some(saved.port)
+}
+
+/// Whether this user's keychain trusts a certificate with our name.
+pub fn ca_trusted() -> bool needs { std.sys.Process } {
+    let out = tool("security", ["dump-trust-settings"], 20) ?? return false
+    out.contains(CA_NAME)
+}
+
+/// Asks macOS to trust our certificate for this user. macOS shows its own password prompt.
+pub fn trust_ca(home: Home, user_home: str) needs { std.sys.Process } fails { Fault } {
+    let keychain = "$user_home/Library/Keychains/login.keychain-db"
+    let _ = tool("security", ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain, home.ca_pem()], 300)?
+}
+
+pub fn untrust_ca(home: Home) needs { std.sys.Process } fails { Fault } {
+    let _ = tool("security", ["remove-trusted-cert", home.ca_pem()], 300)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Job { Check, ProxyOn, ProxyOff, Trust, Untrust }
+
+/// Does one job at a time off the window's thread, because these tools are slow and may stop to
+/// ask for a password. Ends when `jobs` closes.
+pub fn helper_main(hub: Shared<Mutex<Hub>>, home: Home, user_home: str, port: u64, jobs: std.sync.Channel<Job>) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let job = match try jobs.recv() { .Ok(j) => j, .Err(_) => break }
+        Shared.with_mutex(hub, { mut h => h.mac.busy = true })
+        let failed = false
+        let said: str = try {
+            match job {
+                .Check => ""
+                .ProxyOn => system_proxy_on(home, port)?
+                .ProxyOff => { let _ = system_proxy_off(home)?; "" }
+                .Trust => { trust_ca(home, user_home)?; "This Mac now trusts the certificate." }
+                .Untrust => { untrust_ca(home)?; "This Mac no longer trusts the certificate." }
+            }
+        } catch { Fault { text } => { failed = true; text } }
+        let on = left_on(home).is_some()
+        let trusted = ca_trusted()
+        Shared.with_mutex(hub, { mut h =>
+            h.mac = MacState { proxy_on: on, trusted, busy: false, rev: h.mac.rev + 1, message: said, failed }
+        })
+    }
+}

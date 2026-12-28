@@ -1,0 +1,71 @@
+/// Settings and the certificate authority, kept in `~/.detour`.
+namespace detour
+
+/// Files this app keeps between runs.
+pub struct Home { pub dir: str }
+
+pub fn Home.settings(h: Home) -> str { "${h.dir}/settings.json" }
+pub fn Home.ca_pem(h: Home) -> str { "${h.dir}/ca.pem" }
+pub fn Home.ca_key(h: Home) -> str { "${h.dir}/ca.key" }
+/// The Mac's proxy settings as they were before this app changed them.
+pub fn Home.restore(h: Home) -> str { "${h.dir}/restore.txt" }
+
+/// Finds or makes the folder. Only its owner may look inside, because the CA key lives there.
+pub fn Home.open() -> Home needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let dir: str = match std.sys.Env.var("DETOUR_HOME") {
+        .Some(d) => d
+        .None => {
+            let home = std.sys.Env.var("HOME") ?? fail Fault { text: "HOME is not set" }
+            "$home/.detour"
+        }
+    }
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+    } catch { e => fail Fault { text: "could not create $dir: $e" } }
+    Home { dir }
+}
+
+pub fn Home.load_settings(h: Home) -> Settings needs { std.sys.Fs } fails { Fault } {
+    let path = h.settings()
+    let here = std.sys.Fs.exists(path) ?? false
+    if !here { return Settings {} }
+    let text = std.sys.Fs.read_text(path) ?? fail Fault { text: "could not read $path" }
+    std.json.decode<Settings>(text) ?? fail Fault { text: "$path is not valid; fix it or delete it" }
+}
+
+pub fn Home.save_settings(h: Home, s: Settings) needs { std.sys.Fs } fails { Fault } {
+    let text = std.json.encode(s)
+    let nice = std.json.format_pretty(text) ?? text.clone()
+    try { std.sys.Fs.write_atomic(h.settings(), std.bytes.of_str("$nice\n"))? } catch {
+        e => fail Fault { text: "could not save the settings: $e" }
+    }
+}
+
+/// Writes a file only its owner can read.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+}
+
+/// Loads the certificate authority, creating it the first time.
+pub fn Home.load_ca(h: Home) -> Ca needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Fault } {
+    let have = (std.sys.Fs.exists(h.ca_key()) ?? false) && (std.sys.Fs.exists(h.ca_pem()) ?? false)
+    if have {
+        let key = std.sys.Fs.read(h.ca_key()) ?? fail Fault { text: "could not read ${h.ca_key()}" }
+        let pem = std.sys.Fs.read(h.ca_pem()) ?? fail Fault { text: "could not read ${h.ca_pem()}" }
+        let chain = tls.cfg_chain_pem(pem) ?? fail Fault { text: "${h.ca_pem()} is damaged" }
+        if key.len() != 32 || chain.len() != 1 { fail Fault { text: "the certificate in ${h.dir} is damaged; delete ca.pem and ca.key to make a new one" } }
+        let k: [u8; 32] = [0; 32]
+        for i in 0..32u64 { k[i] = key[i] }
+        return Ca { der: chain[0].clone(), key: k, leaf_key: random_key()? }
+    }
+    let ca = Ca.create(std.sys.Clock.wall())?
+    try {
+        write_private(h.ca_key(), ca.key)?
+        std.sys.Fs.write(h.ca_pem(), tls.cert_pem(ca.der))?
+    } catch { e => fail Fault { text: "could not save the certificate: $e" } }
+    ca
+}

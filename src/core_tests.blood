@@ -1,0 +1,161 @@
+namespace detour
+
+priv fn url(s: str) -> Url { parse_url(s) ?? Url { tls: false, host: "bad", port: 0, path: "" } }
+priv fn remote(from: str, to: str, u: str) -> str {
+    let r = Rule { kind: .Remote, enabled: true, from: from.clone(), to: to.clone() }
+    match r.remote_target(url(u)) { .Some(x) => x.text(), .None => "-" }
+}
+priv fn local(from: str, to: str, u: str) -> str {
+    let r = Rule { kind: .Local, enabled: true, from: from.clone(), to: to.clone() }
+    match r.local_target(url(u)) { .Some(x) => "${x.path}|${x.rest}", .None => "-" }
+}
+priv fn head(s: str) -> Head {
+    match parse_head(s) { .Ready(h) => h.clone(), _ => Head { a: "bad", b: "", c: "", headers: [], len: 0 } }
+}
+
+test "a head is parsed only once complete" {
+    assert parse_head("GET / HTTP/1.1\r\nHost: a\r\n") is .NeedMore
+    let h = head("GET /x HTTP/1.1\r\nHost: a.test\r\nX-Two:  b \r\n\r\nbody")
+    assert h.a == "GET" && h.b == "/x" && h.c == "HTTP/1.1"
+    assert h.get("host") == "a.test" && h.get("x-two") == "b"
+    assert h.len == 45
+}
+
+test "malformed heads are refused" {
+    assert parse_head("GET\r\n\r\n") is .Bad(_)
+    assert parse_head("GET / HTTP/1.1\r\nHost : a\r\n\r\n") is .Bad(_)
+    assert parse_head("GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n") is .Bad(_)
+}
+
+test "ambiguous request framing is refused" {
+    let both = head("POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert (try request_framing(both)).is_err()
+    let two = head("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n")
+    assert (try request_framing(two)).is_err()
+    assert request_framing(head("GET / HTTP/1.1\r\n\r\n"))? == .Empty
+}
+
+test "response framing follows the request method and status" {
+    let h = head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+    assert response_framing(h, "GET", 200)? == .Length(5)
+    assert response_framing(h, "HEAD", 200)? == .Empty
+    assert response_framing(h, "GET", 304)? == .Empty
+    assert response_framing(head("HTTP/1.1 200 OK\r\n\r\n"), "GET", 200)? == .UntilClose
+}
+
+test "a chunked body is walked whatever way it is split" (split: u64) {
+    let wire = "4;x=1\r\nWiki\r\n5\r\npedia\r\n0\r\nT: 1\r\n\r\nNEXT"
+    let b = Body.new(.Chunked)
+    let cap = std.bytes.Bytes.new()
+    let cut_at = split % wire.len()
+    let used = b.feed(wire[0..cut_at], mut cap, 100)
+    if used == cut_at { used += b.feed(wire[cut_at..], mut cap, 100) }
+    assert b.done && !b.bad
+    assert cap.to_str()? == "Wikipedia"
+    assert used == wire.len() - 4
+}
+
+test "a capture stops at its limit while the body is still counted" {
+    let b = Body.new(.Length(6))
+    let cap = std.bytes.Bytes.new()
+    assert b.feed("abcdefgh", mut cap, 4) == 6
+    assert cap.to_str()? == "abcd" && b.size == 6 && b.done
+}
+
+test "a bad chunk size is an error" {
+    let b = Body.new(.Chunked)
+    let cap = std.bytes.Bytes.new()
+    let _ = b.feed("zz\r\n", mut cap, 100)
+    assert b.bad
+}
+
+test "urls" {
+    let u = url("HTTPS://API.test:8443/a?b#c")
+    assert u.tls && u.host == "api.test" && u.port == 8443 && u.path == "/a?b"
+    assert url("http://a.test").text() == "http://a.test/"
+    assert url("http://[::1]:3000/x").text() == "http://[::1]:3000/x"
+    assert parse_url("http://user@a.test/").is_none()
+    assert parse_url("ftp://a.test/").is_none()
+}
+
+test "a forwarded head keeps unknown headers and drops proxy ones" {
+    let raw = "GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\nX-A: 1\r\n\r\n"
+    let out = forward_head(raw, head(raw), url("http://b.test:81/y")).to_str()?
+    assert out == "GET /y HTTP/1.1\r\nHost: b.test:81\r\nX-A: 1\r\n\r\n"
+}
+
+test "map remote" {
+    assert remote("https://api.test/v1/*", "http://localhost:3000/*", "https://api.test/v1/users?id=1") == "http://localhost:3000/users?id=1"
+    assert remote("api.test", "localhost:3000", "https://api.test/a/b") == "https://localhost:3000/a/b"
+    assert remote("http://api.test/*", "http://x.test/*", "https://api.test/a") == "-"
+    assert remote("api.test/one", "http://x.test/two", "http://api.test/one?q=1") == "http://x.test/two?q=1"
+    assert remote("*.api.test/*", "http://x.test/*", "http://eu.api.test/a") == "http://x.test/a"
+    assert remote("*.api.test/*", "http://*.x.test/*", "http://eu.api.test/a") == "http://eu.x.test/a"
+    assert remote("API.test/*", "http://x.test/*", "http://api.test/A") == "http://x.test/A"
+}
+
+test "map local" {
+    assert local("a.test/app.js", "/tmp/app.js", "https://a.test/app.js?v=2") == "/tmp/app.js|"
+    assert local("a.test/static/*", "/srv/*", "https://a.test/static/css/a.css?v=2") == "/srv/css/a.css|"
+    assert local("a.test/static/*", "/srv", "https://a.test/static/a%20b.css") == "/srv|a b.css"
+    assert local("a.test/static/*", "/srv", "https://b.test/static/a.css") == "-"
+}
+
+test "map local cannot leave its folder" {
+    assert local("a.test/*", "/srv/*", "https://a.test/../../etc/passwd") == "/srv/etc/passwd|"
+    assert local("a.test/*", "/srv/*", "https://a.test/%2e%2e/%2e%2e%2fetc/passwd") == "/srv/etc/passwd|"
+}
+
+test "hosts to leave encrypted" {
+    let l: Vec<str> = ["*.apple.com", "bank.test"]
+    assert host_listed(l, "gs.apple.com") && host_listed(l, "apple.com") && host_listed(l, "bank.test")
+    assert !host_listed(l, "notapple.com") && !host_listed(l, "a.bank.test")
+}
+
+test "a rule names a host only for schemes it can match" {
+    let r = Rule { kind: .Remote, enabled: true, from: "https://*.a.test/x", to: "http://b.test/y" }
+    assert rules_name_host([r.clone()], "q.a.test", 443)
+    assert !rules_name_host([r.clone()], "b.test", 443)
+    assert !rules_name_host([Rule { from: "http://q.a.test/", ..r.clone() }], "q.a.test", 443)
+}
+
+/// A minimal TLS 1.3 ClientHello for `a.test` offering h2 and http/1.1.
+priv fn sample_hello() -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    ext.push_bytes(b"\x00\x00\x00\x0b\x00\x09\x00\x00\x06a.test")
+    ext.push_bytes(b"\x00\x10\x00\x0e\x00\x0c\x02h2\x08http/1.1")
+    ext.push_bytes(b"\x00\x2b\x00\x03\x02\x03\x04")
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"\x03\x03")
+    for _ in 0..32u64 { body.push_byte(7) }
+    body.push_bytes(b"\x00\x00\x02\x13\x01\x01\x00")
+    body.push_u16_be(ext.len().to_u16())
+    body.push_bytes(ext)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x16\x03\x01")
+    out.push_u16_be((body.len() + 4).to_u16())
+    out.push_bytes(b"\x01\x00")
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "a client hello is read" {
+    let d = sample_hello()
+    match peek_hello(d) {
+        .Hello(h) => {
+            assert h.sni == "a.test" && h.tls13 && h.alpn.len() == 2
+            assert h.can_decrypt()
+        }
+        _ => { assert false }
+    }
+}
+
+test "a partial or foreign hello never traps" (cut_at: u64, flip: u64, bit: u64) {
+    let d = sample_hello()
+    let n = cut_at % d.len()
+    assert !(peek_hello(d.view_of()[0..n]) is .Hello(_))
+    d[flip % d.len()] ^= (bit % 256).to_u8()
+    let _ = peek_hello(d)
+    assert peek_hello("SSH-2.0-x") is .NotTls
+}

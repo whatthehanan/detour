@@ -1,0 +1,21 @@
+/// Room for many connections at once. macOS gives a program 256 open files unless it asks for more.
+namespace detour
+
+@repr(C) @derive(Copy)
+priv struct FileLimit { now: u64, most: u64 }
+
+extern service LimitSys {
+    fn get(what: i32, mut l: FileLimit) -> i32 = "getrlimit";
+    fn set(what: i32, l: FileLimit) -> i32 = "setrlimit";
+}
+
+const WANTED: u64 = 10240
+
+/// Raises the open file limit. Staying at the old limit only means fewer connections at once.
+pub fn raise_file_limit() needs { LimitSys } {
+    let what: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+    let l = FileLimit { now: 0, most: 0 }
+    if LimitSys.get(what, mut l) != 0 || l.now >= WANTED { return }
+    l.now = std.num.min(WANTED, l.most)
+    let _ = LimitSys.set(what, l)
+}

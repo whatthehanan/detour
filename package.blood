@@ -1,0 +1,16 @@
+/// A Charles-style debugging proxy for macOS, written in Blood.
+Package {
+    name: "detour"
+    version: "0.1.0"
+    entry: "detour.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
+}

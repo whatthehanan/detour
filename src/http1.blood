@@ -1,0 +1,391 @@
+/// HTTP/1.x message heads and body framing over byte buffers. Nothing here touches a socket.
+namespace detour
+
+/// Largest request or response head the proxy accepts.
+pub const MAX_HEAD: u64 = 262144
+
+/// One header line. `from..to` is the whole line, terminator included, inside the parsed bytes,
+/// so an untouched header is forwarded byte for byte.
+pub struct Header {
+    pub name: str
+    pub value: str
+    pub from: u64
+    pub to: u64
+}
+
+/// A parsed head. For a request, `a`, `b` and `c` are method, target and version; for a response
+/// they are version, status and reason.
+pub struct Head {
+    pub a: str
+    pub b: str
+    pub c: str
+    pub headers: Vec<Header>
+    /// Bytes the head takes up, blank line included.
+    pub len: u64
+}
+
+pub enum Parsed {
+    NeedMore
+    Bad(str)
+    Ready(Head)
+}
+
+/// Index just past the blank line that ends a head, or `None` until it has arrived.
+priv fn head_end(d: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < d.len() {
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        if nl == d.len() { return .None }
+        if nl + 1 < d.len() && d[nl + 1] == '\n' { return .Some(nl + 2) }
+        if nl + 2 < d.len() && d[nl + 1] == '\r' && d[nl + 2] == '\n' { return .Some(nl + 3) }
+        at = nl + 1
+    }
+    .None
+}
+
+priv fn is_token_byte(c: u8) -> bool {
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    std.bytes.find_byte_opt(b"!#$%&'*+-.^_`|~", c) is .Some(_)
+}
+
+/// Parses the head at the front of `d`.
+pub fn parse_head(d: [u8]) -> Parsed {
+    let .Some(end) = head_end(d) else {
+        if d.len() > MAX_HEAD { return .Bad("message head is too large") }
+        return .NeedMore
+    }
+    if end > MAX_HEAD { return .Bad("message head is too large") }
+    let nl = std.bytes.find_byte(d, 0, end, '\n')
+    let line = std.text.from_utf8_lossy(std.bytes.trim_ascii(d[0..nl]))
+    let s1 = std.text.find(line, " ") ?? line.len()
+    if s1 == line.len() { return .Bad("malformed start line") }
+    let a = cut(line, 0, s1)
+    let rest = cut(line, s1 + 1, line.len())
+    let s2 = std.text.find(rest, " ") ?? rest.len()
+    let b = cut(rest, 0, s2)
+    let c: str = if s2 < rest.len() { cut(rest, s2 + 1, rest.len()) } else { "" }
+    let headers: Vec<Header> = []
+    let at = nl + 1
+    while at < end {
+        let e = std.bytes.find_byte(d, at, end, '\n')
+        let row = std.bytes.trim_ascii_end(d[at..e])
+        if row.len() == 0 { break }
+        if row[0] == ' ' || row[0] == '\t' { return .Bad("folded header line") }
+        let colon = std.bytes.find_byte(row, 0, row.len(), ':')
+        if colon == 0 || colon == row.len() { return .Bad("malformed header line") }
+        for i in 0..colon {
+            if !is_token_byte(row[i]) { return .Bad("malformed header name") }
+        }
+        headers.push(Header {
+            name: std.text.from_utf8_lossy(row[0..colon])
+            value: std.text.from_utf8_lossy(std.bytes.trim_ascii(row[colon + 1..]))
+            from: at
+            to: e + 1
+        })
+        at = e + 1
+    }
+    .Ready(Head { a, b, c, headers, len: end })
+}
+
+pub fn same_name(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b)
+}
+
+/// The first value of header `name`, or the empty string.
+pub fn Head.get(h: Head, name: str) -> str {
+    for x in h.headers {
+        if same_name(x.name, name) { return x.value.clone() }
+    }
+    ""
+}
+
+pub fn Head.has(h: Head, name: str) -> bool {
+    for x in h.headers {
+        if same_name(x.name, name) { return true }
+    }
+    false
+}
+
+/// Whether a comma-separated header lists `token`.
+pub fn Head.lists(h: Head, name: str, token: str) -> bool {
+    for x in h.headers {
+        if same_name(x.name, name) {
+            for part in x.value.split(",") {
+                if same_name(part.trim(), token) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// How the end of a body is found.
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    Empty
+    Length(u64)
+    Chunked
+    UntilClose
+}
+
+/// The single agreed Content-Length, or `Bad` when the lines disagree or aren't numbers.
+priv fn content_length(h: Head) -> Option<u64> fails { std.Malformed } {
+    let found: Option<u64> = .None
+    for x in h.headers {
+        if !same_name(x.name, "content-length") { continue }
+        let v = x.value.clone()
+        if v.is_empty() { fail std.Malformed { at: 0 } }
+        for i in 0..v.len() {
+            if v.byte(i) < '0' || v.byte(i) > '9' { fail std.Malformed { at: i } }
+        }
+        let n = try { std.num.parse_u64(v)? } catch {
+            std.Malformed { at } => fail std.Malformed { at },
+            std.Overflow {} => fail std.Malformed { at: 0 },
+        }
+        if found is .Some(old) && old != n { fail std.Malformed { at: 0 } }
+        found = .Some(n)
+    }
+    found
+}
+
+/// The framing of a request body. Ambiguous framing is refused, so two servers can never disagree
+/// about where one request ends.
+pub fn request_framing(h: Head) -> Framing fails { std.Malformed } {
+    let len = content_length(h)?
+    if h.has("transfer-encoding") {
+        if len.is_some() { fail std.Malformed { at: 0 } }
+        if !same_name(h.get("transfer-encoding").trim(), "chunked") { fail std.Malformed { at: 0 } }
+        return .Chunked
+    }
+    match len {
+        .Some(n) => if n == 0 { .Empty } else { .Length(n) }
+        .None => .Empty
+    }
+}
+
+/// The framing of a response body to a `method` request.
+pub fn response_framing(h: Head, method: str, status: u64) -> Framing fails { std.Malformed } {
+    if method == "HEAD" || status == 204 || status == 304 || status < 200 { return .Empty }
+    if h.has("transfer-encoding") {
+        return if h.lists("transfer-encoding", "chunked") { .Chunked } else { .UntilClose }
+    }
+    match content_length(h)? {
+        .Some(n) => if n == 0 { .Empty } else { .Length(n) }
+        .None => .UntilClose
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ChunkAt { Size, Ext, Data, DataEnd, Trailer, TrailerLine }
+
+/// Walks a body as it streams past, copying its payload into a bounded capture.
+@derive(Copy)
+pub struct Body {
+    pub framing: Framing
+    pub left: u64 = 0
+    pub done: bool = false
+    pub bad: bool = false
+    /// Payload bytes seen, captured or not.
+    pub size: u64 = 0
+    priv at: ChunkAt = .Size
+    priv digits: u64 = 0
+}
+
+pub fn Body.new(f: Framing) -> Body {
+    match f {
+        .Empty => Body { framing: f, done: true }
+        .Length(n) => Body { framing: f, left: n }
+        _ => Body { framing: f }
+    }
+}
+
+priv fn keep(mut cap: std.bytes.Bytes, d: [u8], limit: u64) {
+    if cap.len() >= limit { return }
+    let room = limit - cap.len()
+    cap.push_bytes(d[0..std.num.min(room, d.len())])
+}
+
+priv fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Consumes the part of `d` that belongs to this body and returns how many bytes that is.
+pub fn Body.feed(mut b: Body, d: [u8], mut cap: std.bytes.Bytes, limit: u64) -> u64 {
+    if b.done || b.bad { return 0 }
+    match b.framing {
+        .Empty => { b.done = true; 0 }
+        .UntilClose => {
+            keep(mut cap, d, limit)
+            b.size += d.len()
+            d.len()
+        }
+        .Length(_) => {
+            let n = std.num.min(b.left, d.len())
+            keep(mut cap, d[0..n], limit)
+            b.left -= n
+            b.size += n
+            if b.left == 0 { b.done = true }
+            n
+        }
+        .Chunked => b.feed_chunked(d, mut cap, limit)
+    }
+}
+
+priv fn Body.feed_chunked(mut b: Body, d: [u8], mut cap: std.bytes.Bytes, limit: u64) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && !b.done && !b.bad {
+        if b.at == .Data {
+            let n = std.num.min(b.left, d.len() - i)
+            keep(mut cap, d[i..i + n], limit)
+            b.size += n
+            b.left -= n
+            i += n
+            if b.left == 0 { b.at = .DataEnd }
+            continue
+        }
+        let c = d[i]
+        i += 1
+        match b.at {
+            .Size => {
+                if hex_value(c) is .Some(v) {
+                    b.digits += 1
+                    if b.digits > 15 { b.bad = true } else { b.left = b.left * 16 + v }
+                } else if b.digits == 0 {
+                    b.bad = true
+                } else if c == '\n' {
+                    b.end_size()
+                } else if c == ';' || c == ' ' || c == '\t' || c == '\r' {
+                    b.at = .Ext
+                } else {
+                    b.bad = true
+                }
+            }
+            .Ext => if c == '\n' { b.end_size() }
+            .DataEnd => {
+                if c == '\n' { b.at = .Size; b.digits = 0; b.left = 0 } else if c != '\r' { b.bad = true }
+            }
+            .Trailer => {
+                if c == '\n' { b.done = true } else if c != '\r' { b.at = .TrailerLine }
+            }
+            .TrailerLine => if c == '\n' { b.at = .Trailer }
+            .Data => {}
+        }
+    }
+    i
+}
+
+priv fn Body.end_size(mut b: Body) {
+    b.at = if b.left == 0 { .Trailer } else { .Data }
+}
+
+/// Where a request goes.
+@derive(Eq)
+pub struct Url {
+    pub tls: bool
+    pub host: str
+    pub port: u64
+    /// Path and query, always starting with `/`.
+    pub path: str
+}
+
+/// Splits `host`, `host:port`, `[v6]` or `[v6]:port`. `None` when it can't be a host.
+pub fn split_authority(s: str, default_port: u64) -> Option<(str, u64)> {
+    let host: str = ""
+    let port: str = ""
+    if s.starts_with("[") {
+        let close = std.text.find(s, "]") ?? return .None
+        host = cut(s, 1, close)
+        let tail = cut(s, close + 1, s.len())
+        if tail.starts_with(":") { port = cut(tail, 1, tail.len()) } else if !tail.is_empty() { return .None }
+    } else {
+        let colon = std.text.find(s, ":") ?? s.len()
+        host = cut(s, 0, colon)
+        if colon < s.len() { port = cut(s, colon + 1, s.len()) }
+    }
+    if host.is_empty() { return .None }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c <= ' ' || c == '/' || c == '@' || c == '?' || c == '#' || c == '\\' || c == 127 { return .None }
+    }
+    let n = if port.is_empty() { default_port } else { std.num.parse_u64(port) ?? 0 }
+    if n == 0 || n > 65535 { return .None }
+    .Some((lower(host), n))
+}
+
+pub fn parse_url(s: str) -> Option<Url> {
+    let lower = lower(s[0..std.text.floor_char_boundary(s, std.num.min(s.len(), 8))])
+    let tls = lower.starts_with("https://")
+    if !tls && !lower.starts_with("http://") { return .None }
+    let skip: u64 = if tls { 8 } else { 7 }
+    let rest = cut(s, skip, s.len())
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+    }
+    let .Some(hp) = split_authority(rest[0..end], if tls { 443 } else { 80 }) else { return .None }
+    let path = cut(rest, end, rest.len())
+    let hash = std.text.find(path, "#") ?? path.len()
+    path = cut(path, 0, hash)
+    if !path.starts_with("/") { path = "/$path" }
+    .Some(Url { tls, host: hp.0.clone(), port: hp.1, path })
+}
+
+/// `host` or `host:port`, leaving out the scheme's default port.
+pub fn Url.authority(u: Url) -> str {
+    let h: str = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    if u.port == (if u.tls { 443 } else { 80 }) { h } else { "$h:${u.port}" }
+}
+
+pub fn Url.text(u: Url) -> str {
+    let scheme: str = if u.tls { "https" } else { "http" }
+    "$scheme://${u.authority()}${u.path}"
+}
+
+/// What distinguishes one upstream connection from another.
+pub fn Url.key(u: Url) -> str { "${u.tls}|${u.host}|${u.port}" }
+
+/// The head sent upstream: origin-form target, the right Host, and none of the headers meant for
+/// this proxy. All other lines are copied from `raw` unchanged.
+pub fn forward_head(raw: [u8], h: Head, u: Url) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(h.len + 64)
+    out.push_str("${h.a} ${u.path} HTTP/1.1\r\n")
+    out.push_str("Host: ${u.authority()}\r\n")
+    for x in h.headers {
+        if same_name(x.name, "host") || same_name(x.name, "proxy-connection") || same_name(x.name, "proxy-authorization") { continue }
+        out.push_bytes(raw[x.from..x.to])
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// A complete response made by the proxy itself.
+pub fn make_response(status: u64, reason: str, content_type: str, body: [u8], close: bool, head_only: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\n")
+    out.push_str("Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Proxied-By: detour\r\n")
+    if close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if !head_only { out.push_bytes(body) }
+    out
+}
+
+pub fn lower(s: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str from {} {
+    let out: str = ""
+    out.push(s[from..to])
+    out
+}

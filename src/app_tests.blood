@@ -1,0 +1,342 @@
+/// Tests for the window's behavior and for reading macOS settings.
+namespace detour
+
+
+fn flow(url: str, status: u64) -> Flow {
+    let u = parse_url(url) ?? Url { tls: false, host: "bad", port: 0, path: "" }
+    let f = Flow {
+        id: 0, at: std.time.Timestamp { ns: 0 }, started_ns: 0, method: "GET", url: url.clone(), host: u.host.clone(), path: u.path.clone()
+        tls: u.tls, req_body: std.bytes.Bytes.new(), res_body: std.bytes.Bytes.new()
+    }
+    f.status = status
+    f.req_head = "GET $url HTTP/1.1\r\nHost: ${u.host}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    f.res_head = "HTTP/1.1 $status X\r\nContent-Type: application/json\r\n\r\n"
+    f.res_body.push_str("{\"a\":1}")
+    f.res_size = f.res_body.len()
+    f
+}
+
+fn hub_of(urls: Vec<str>) -> Shared<Mutex<Hub>> {
+    let h = Hub.new(Settings {})
+    for u in urls {
+        let id = h.begin(flow(u.clone(), 200))
+        h.finish(id, .Done, "", 0)
+    }
+    Shared.new_mutex(h)
+}
+
+test "networksetup output is read back" {
+    let list = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Old VPN\nUSB 10/100/1000 LAN\n"
+    assert parse_services(list) == ["Wi-Fi", "USB 10/100/1000 LAN"]
+    let p = parse_web_proxy("Enabled: Yes\nServer: proxy.corp.test\nPort: 8080\nAuthenticated Proxy Enabled: 1\n")
+    assert p.on && p.server == "proxy.corp.test" && p.port == 8080 && p.password
+    let off = parse_web_proxy("Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n")
+    assert !off.on && off.server.is_empty() && !off.password
+    assert parse_web_proxy("URL: http://wpad/x.pac\nEnabled: Yes\n").on
+}
+
+test "bodies are decoded, laid out and folded" {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip"
+    let zipped = std.compress.gzip.compress(std.bytes.of_str("{\"a\":[1,2]}"))
+    assert header_of(head, "content-encoding") == "gzip"
+    assert decoded(head, zipped) == .Some(std.bytes.of_str("{\"a\":[1,2]}"))
+    let out: Vec<str> = []
+    body_lines(mut out, head, zipped, zipped.len(), 80)
+    assert out.len() > 4 && out[1] == "{"
+    // Damaged data is shown raw instead of hidden.
+    out.clear()
+    body_lines(mut out, head, zipped[0..8], 8, 80)
+    assert out[1].contains("could not undo")
+    let folded: Vec<str> = []
+    push_lines(mut folded, "aaaaaaaaaaaaaaaaaaaaéé\r\nb", 21)
+    assert folded == ["aaaaaaaaaaaaaaaaaaaa", "éé", "b"]
+    let hex: Vec<str> = []
+    let raw: Vec<u8> = [0, 65, 255]
+    body_lines(mut hex, "HTTP/1.1 200 OK", raw, 3, 80)
+    assert hex[1].starts_with("00000000  00 41 ff") && hex[1].ends_with(".A.")
+}
+
+test "file names from URLs stay inside one folder" {
+    assert file_name("/a/b.json?x=/y") == "b.json"
+    assert file_name("/a/%2e%2e%2fetc") == "body.txt" && file_name("/a/x%2fy") == "x_y" && file_name("/") == "body.txt"
+}
+
+test "a repeat carries the whole request again" {
+    let f = flow("http://a.test/x?q=1", 200)
+    f.method = "POST"
+    f.req_body.push_str("hi")
+    f.req_size = 2
+    let raw = f.replay() ?? std.bytes.Bytes.new()
+    let text = std.text.from_utf8_lossy(raw)
+    assert text.starts_with("POST http://a.test/x?q=1 HTTP/1.1\r\n") && text.contains("Accept: */*\r\n")
+    assert text.ends_with("Content-Length: 2\r\n\r\nhi") && !text.contains("Connection")
+    f.req_size = 3
+    assert f.replay() is .None
+    assert flow("http://a.test/it's", 200).curl().starts_with("curl 'http://a.test/it'\\''s'")
+}
+
+test "filter, pick, repeat, map and clear" {
+    let hub = hub_of(["http://a.test/one", "https://b.test/two?x=1", "http://a.test/three"])
+    let a = App.new(Settings {}, 9090, false)
+    a.update(hub, .Tick)
+    assert a.rows.len() == 3 && a.total == 3
+    a.update(hub, .Filter("B.test"))
+    assert a.rows.len() == 1 && a.rows[0].host == "b.test"
+    a.update(hub, .Filter(""))
+    a.update(hub, .Step(1))
+    a.update(hub, .Step(1))
+    assert a.picked == 2 && a.title == "https://b.test/two?x=1" && a.can_repeat
+    let seen = false
+    for l in a.lines { if l.text == "  \"a\": 1" { seen = true } }
+    assert seen && a.lines[1].header && a.lines[1].name == "Content-Type"
+    a.update(hub, .Repeat)
+    assert Shared.with_mutex(hub, { mut h => h.repeats.len() }) == 1
+    a.update(hub, .MapPicked(.Remote))
+    assert a.settings.rules[0].from == "https://b.test/two"
+    a.update(hub, .RuleTo { i: 0, text: "localhost:3000/two" })
+    assert Shared.with_mutex(hub, { mut h => h.settings.rules[0].to.clone() }) == "localhost:3000/two"
+    a.update(hub, .RuleDelete(0))
+    assert Shared.with_mutex(hub, { mut h => h.settings.rules.is_empty() })
+    assert !a.message.is_empty()
+    a.update(hub, .Open(.Https))
+    assert a.message.is_empty()
+    a.update(hub, .Skip("a.test, *.b.test"))
+    assert a.settings.skip_hosts == ["a.test", "*.b.test"]
+    a.update(hub, .Clear)
+    assert a.rows.is_empty() && a.picked == 0
+    Shared.release_mutex(move hub)
+}
+
+test "a long list follows new traffic only while it is at the end" {
+    let urls: Vec<str> = []
+    for i in 0..200u64 { urls.push("http://a.test/$i") }
+    let hub = hub_of(urls)
+    let a = App.new(Settings {}, 9090, false)
+    a.update(hub, .Tick)
+    let end = a.list_y
+    assert end > 0.0
+    let at = list_at(200, ROW_H, a.list_y, a.list_h())
+    assert at.end == 200 && at.end - at.first < 40
+    a.update(hub, .ListWheel(-500.0))
+    let held = a.list_y
+    Shared.with_mutex(hub, { mut h => let _ = h.begin(flow("http://a.test/new", 200)) })
+    a.update(hub, .Tick)
+    assert a.list_y == held
+    a.update(hub, .ListWheel(100000.0))
+    Shared.with_mutex(hub, { mut h => let _ = h.begin(flow("http://a.test/new", 200)) })
+    a.update(hub, .Tick)
+    assert a.list_y > end
+    Shared.release_mutex(move hub)
+}
+
+/// Draws one frame without a screen and returns how many things it placed.
+fn frame(a: App) -> u64 {
+    let v = ui.View.new<Msg>(4096, a.w, a.h)
+    v.begin()
+    draw(a, mut v)
+    v.finish_build()
+    let laid = ui.engine.Laid.new(4096)
+    ui.engine.place(v.decl, a.w, a.h, ui.OutlineText {}, mut laid)
+    v.node_count()
+}
+
+test "every page draws, with and without traffic" {
+    let none = hub_of([])
+    let a = App.new(Settings {}, 9090, true)
+    a.update(none, .Tick)
+    assert frame(a) > 20
+    let urls: Vec<str> = []
+    for i in 0..3000u64 { urls.push("http://a.test/$i") }
+    let hub = hub_of(urls)
+    a.update(hub, .Tick)
+    a.update(hub, .Pick(3000))
+    let busy = frame(a)
+    // Only the visible rows are drawn.
+    assert busy > 100 && busy < 1200
+    a.update(hub, .AddRule(.Local))
+    a.update(hub, .Open(.Rules))
+    assert frame(a) > 30
+    a.update(hub, .Open(.Https))
+    assert frame(a) > 30
+    Shared.release_mutex(move none)
+    Shared.release_mutex(move hub)
+}
+
+test "Repeat reaches the engine and records a new request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ca = Ca.create(std.sys.Clock.wall())?
+        let dir = "/tmp/detour-test-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.Fs.write("$dir/hello.txt", std.bytes.of_str("hello"))?
+        let rule = Rule { kind: .Local, enabled: true, from: "map.test/*", to: dir.clone() }
+        let hub = Shared.new_mutex(Hub.new(Settings { rules: [rule] }))
+        let id = Shared.with_mutex(hub, { mut h => h.begin(flow("http://map.test/hello.txt", 200)) })
+        let a = App.new(Settings {}, 0, false)
+        a.update(hub, .Tick)
+        a.update(hub, .Pick(id))
+        let started = std.sync.Channel.new<Started>(1)
+        let seen: str = scope {
+            let engine = fork { engine_main(hub, ca, "", 0, false, started) }
+            let seen: str = ""
+            match move try started.recv() {
+                .Ok(.Ready { waker, .. }) => {
+                    a.update(hub, .Repeat)
+                    waker.wake()
+                    for _ in 0..100u64 {
+                        std.sys.Clock.sleep(std.time.millis(20))
+                        seen = Shared.with_mutex(hub, { mut h =>
+                            if h.flows.len() > 1 && h.flows[1].state == .Done { "${h.flows[1].status} ${std.text.from_utf8_lossy(h.flows[1].res_body)}" } else { "" }
+                        })
+                        if !seen.is_empty() { break }
+                    }
+                    Shared.with_mutex(hub, { mut h => h.stop = true })
+                    waker.wake()
+                    waker.release()
+                }
+                .Ok(.Refused { text }) => seen = text
+                .Err(_) => seen = "no answer"
+            }
+            std.tasks.Task.join_ok(move engine)
+            seen
+        }
+        std.sync.Channel.close_drain(move started) { move s => s.discard() }
+        Shared.release_mutex(move hub)
+        std.sys.Fs.remove_tree(dir)?
+        assert seen == "200 hello"
+    }
+}
+
+/// Renders `a` off screen and saves it as a PNG.
+priv fn shot(a: App, path: str) -> bool needs { ui.WindowHost } {
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.open(a.w, a.h, "Detour", .Dark, .Headless {})
+    defer sh.close()
+    w.prefer(.Instant)
+    let kind = w.step_host_with(a, mut sh, draw)
+    let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
+    sh.screenshot(path)
+}
+
+/// Walks the window through every state worth looking at and calls `show` for each.
+fn each_page(show: |App, str| -> ()) {
+    let hub = hub_of([])
+    let a = App.new(Settings {}, 9090, false)
+    a.update(hub, .Tick)
+    show(a, "1-start")
+    Shared.with_mutex(hub, { mut h => h.mac = MacState { proxy_on: true, rev: 1 } })
+    a.update(hub, .Tick)
+    show(a, "2-waiting")
+    let urls: Vec<str> = ["https://api.example.com/v1/users?page=2", "http://example.com/", "https://cdn.example.com/app.js", "https://mail.example.com"]
+    for i in 0..26u64 { urls.push("https://api.example.com/v1/users/$i/preferences?expand=everything&locale=en-GB&include=avatar,groups,permissions,recent-activity") }
+    Shared.with_mutex(hub, { mut h =>
+        for u in urls { let _ = h.begin(flow(u.clone(), 200)) }
+        h.flows[1].status = 404
+        h.flows[2].mapped = true
+        h.flows[2].note = "Map Local: ~/work/app.js"
+        h.flows[3].tunnel = true
+        h.flows[4].status = 0
+        h.flows[4].state = .Failed
+        for i in 0..h.flows.len() { h.flows[i].took_ms = i * 37 + 8; if i != 4 { h.flows[i].state = .Done } }
+    })
+    a.update(hub, .Tick)
+    show(a, "3-list")
+    a.update(hub, .Pick(3))
+    a.update(hub, .ListTo(0.0))
+    show(a, "4-details")
+    a.update(hub, .Pick(4))
+    show(a, "5-encrypted")
+    a.update(hub, .Filter("nothing like this"))
+    show(a, "6-no-match")
+    a.update(hub, .ResetFilter)
+    a.update(hub, .Open(.Rules))
+    show(a, "7-no-rules")
+    a.update(hub, .Pick(3))
+    a.update(hub, .MapPicked(.Remote))
+    a.update(hub, .RuleTo { i: 0, text: "localhost:3000/app.js" })
+    a.update(hub, .AddRule(.Local))
+    show(a, "8-rules")
+    a.update(hub, .RuleDelete(1))
+    show(a, "9-undo")
+    a.update(hub, .Open(.Https))
+    show(a, "a-https")
+    Shared.with_mutex(hub, { mut h => h.mac = MacState { proxy_on: true, rev: 2, message: "macOS did not change the proxy settings: the password was not given", failed: true } })
+    a.update(hub, .Tick)
+    a.update(hub, .Open(.Traffic))
+    a.update(hub, .ListTo(0.0))
+    a.update(hub, .Pick(3))
+    a.w = 980.0
+    a.h = 560.0
+    show(a, "b-small")
+    a.update(hub, .Open(.Https))
+    show(a, "c-small-https")
+    a.update(hub, .Dismiss)
+    a.update(hub, .DecryptNow)
+    show(a, "d-untrusted")
+    a.mac.trusted = true
+    show(a, "e-trusted")
+    a.recording = false
+    a.total = 0
+    a.update(hub, .Open(.Traffic))
+    show(a, "f-paused")
+    Shared.release_mutex(move hub)
+}
+
+/// Set DETOUR_SHOTS to a folder to look at every page without opening a window (macOS only).
+test "pages can be rendered to pictures" {
+    provide { ui.WindowHost, std.sys.SystemEnv } {
+        let dir = std.sys.Env.var("DETOUR_SHOTS") ?? ""
+        if dir.is_empty() { return }
+        each_page() { a, name => assert shot(a, "$dir/$name.png") }
+    }
+}
+
+test "decrypting waits for the certificate, and problems stay until dismissed" {
+    let hub = hub_of([])
+    let a = App.new(Settings {}, 9090, false)
+    a.update(hub, .Decrypt)
+    assert a.page == .Https && !a.settings.decrypt
+    Shared.with_mutex(hub, { mut h => h.mac = MacState { trusted: true, rev: 1 } })
+    a.update(hub, .Tick)
+    assert a.settings.decrypt && Shared.with_mutex(hub, { mut h => h.settings.decrypt })
+    assert !a.banner()
+    Shared.with_mutex(hub, { mut h => h.mac = MacState { rev: 2, message: "no", failed: true } })
+    for _ in 0..100u64 { a.update(hub, .Tick) }
+    assert a.banner() && a.message == "no"
+    a.update(hub, .Dismiss)
+    assert !a.banner()
+    a.say("done")
+    for _ in 0..100u64 { a.update(hub, .Tick) }
+    assert a.message.is_empty()
+    Shared.release_mutex(move hub)
+}
+
+test "quick filters, deleting a rule and undoing it" {
+    let hub = hub_of(["http://a.test/1", "http://a.test/2", "http://a.test/3"])
+    Shared.with_mutex(hub, { mut h => h.flows[0].status = 500; h.flows[1].mapped = true; h.flows[2].tunnel = true })
+    let a = App.new(Settings {}, 9090, false)
+    a.update(hub, .Tick)
+    a.update(hub, .Show(.Failed))
+    assert a.rows.len() == 1 && a.rows[0].id == 1
+    a.update(hub, .Show(.Mapped))
+    assert a.rows.len() == 1 && a.rows[0].id == 2
+    a.update(hub, .Show(.All))
+    a.update(hub, .Unread)
+    assert a.rows.len() == 2 && !a.unfiltered()
+    a.update(hub, .ResetFilter)
+    assert a.rows.len() == 3 && a.unfiltered()
+    a.update(hub, .Pick(1))
+    a.update(hub, .Split(200.0))
+    let tall = a.detail_h()
+    a.update(hub, .Split(600.0))
+    assert a.detail_h() < tall && a.list_h() >= ROW_H * 3.0 && a.detail_h() > 150.0
+    a.update(hub, .AddRule(.Remote))
+    a.update(hub, .RuleFrom { i: 0, text: "a.test" })
+    assert !a.settings.rules[0].missing().is_empty()
+    a.update(hub, .RuleTo { i: 0, text: "localhost:1" })
+    assert a.settings.rules[0].missing().is_empty()
+    a.update(hub, .RuleDelete(0))
+    assert a.settings.rules.is_empty()
+    a.update(hub, .Undo)
+    assert a.settings.rules.len() == 1 && a.settings.rules[0].from == "a.test"
+    Shared.release_mutex(move hub)
+}

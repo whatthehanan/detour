@@ -1,0 +1,190 @@
+/// Map Remote and Map Local: which URL a rule matches, and what it turns into.
+namespace detour
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleKind { Remote, Local }
+
+/// One mapping. `from` is a URL pattern where `*` matches any run of characters. Each `*` in
+/// `to` is filled with what the matching `*` in `from` stood for.
+@derive(Eq, std.Json)
+pub struct Rule {
+    pub kind: RuleKind
+    pub enabled: bool
+    pub from: str
+    pub to: str
+}
+
+/// Matches `s` against `pat`, returning what each `*` stood for. The last `*` takes everything
+/// left; earlier ones take as little as they can.
+pub fn glob(pat: str, s: str) -> Option<Vec<str>> {
+    let parts = pat.split("*")
+    let n = parts.len()
+    if n == 1 { return if pat == s { .Some([]) } else { .None } }
+    let first = parts[0].clone()
+    let last = parts[n - 1].clone()
+    if !s.starts_with(first) { return .None }
+    let caps: Vec<str> = []
+    let at = first.len()
+    for i in 1..n - 1 {
+        let hit = std.text.find_from(s, parts[i], at) ?? return .None
+        caps.push(cut(s, at, hit))
+        at = hit + parts[i].len()
+    }
+    if s.len() < at + last.len() || !s.ends_with(last) { return .None }
+    caps.push(cut(s, at, s.len() - last.len()))
+    .Some(caps)
+}
+
+/// A pattern with no path means the whole site: `api.test` is `api.test/*`.
+priv fn whole_site(p: str) -> str {
+    let t = p.trim()
+    let start: u64 = match try std.text.find(t, "://") { .Ok(i) => i + 3, .Err(_) => 0 }
+    if t.is_empty() || t[start..].contains("/") { return t }
+    if t.ends_with("*") && t[start..].len() == 1 { return t }
+    "$t/*"
+}
+
+/// Puts the scheme and host of a pattern in the lower case that request URLs use.
+priv fn lower_origin(p: str) -> str {
+    let start: u64 = match try std.text.find(p, "://") { .Ok(i) => i + 3, .Err(_) => 0 }
+    let slash = std.text.find_from(p, "/", start) ?? p.len()
+    let head = lower(p[0..slash])
+    let tail = cut(p, slash, p.len())
+    "$head$tail"
+}
+
+/// The text a pattern is compared with: the scheme only when the pattern names one, the query only
+/// when the pattern has a `?`.
+priv fn subject(u: Url, pat: str) -> str {
+    let full = u.text()
+    let s: str = if pat.contains("://") { full.clone() } else { cut(full, (std.text.find(full, "://") ?? 0) + 3, full.len()) }
+    if pat.contains("?") { return s }
+    let q = std.text.find(s, "?") ?? s.len()
+    cut(s, 0, q)
+}
+
+priv fn query_of(u: Url) -> str {
+    let q = std.text.find(u.path, "?") ?? u.path.len()
+    cut(u.path, q, u.path.len())
+}
+
+pub fn Rule.captures(r: Rule, u: Url) -> Option<Vec<str>> {
+    let pat = lower_origin(whole_site(r.from))
+    if pat.is_empty() { return .None }
+    glob(pat, subject(u, pat))
+}
+
+/// Replaces each `*` of `to` with the next capture.
+priv fn fill(to: str, caps: Vec<str>) -> str {
+    let parts = to.split("*")
+    let out: str = ""
+    // With fewer stars on the right, line up the last ones: the tail of the URL is what matters.
+    let stars = parts.len() - 1
+    let skip = if caps.len() > stars { caps.len() - stars } else { 0 }
+    for i in 0..parts.len() {
+        if i > 0 && skip + i - 1 < caps.len() { out.push(caps[skip + i - 1]) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Where a Map Remote rule sends `u`, or `None` when it doesn't apply.
+pub fn Rule.remote_target(r: Rule, u: Url) -> Option<Url> {
+    let caps = r.captures(u) ?? return .None
+    let to = whole_site(r.to)
+    if to.is_empty() { return .None }
+    if !to.contains("://") {
+        let scheme: str = if u.tls { "https" } else { "http" }
+        to = "$scheme://$to"
+    }
+    let made = fill(to, caps)
+    // The pattern didn't look at the query, so the query goes along unless `to` sets its own.
+    if !r.from.contains("?") && !r.to.contains("?") { made.push(query_of(u)) }
+    parse_url(made)
+}
+
+/// A local file a Map Local rule points at.
+@derive(Eq)
+pub struct LocalTarget {
+    /// The file or folder.
+    pub path: str
+    /// What the last `*` matched, to look up inside `path` when it is a folder.
+    pub rest: str
+}
+
+/// Resolves `.` and `..` in a URL path, dropping any `..` that would climb above its start.
+priv fn safe_relative(p: str) -> str {
+    let out: Vec<str> = []
+    for part in p.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = try out.pop() } else { out.push(part.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn hex_pair(s: str, i: u64) -> Option<u8> {
+    if i + 2 > s.len() { return .None }
+    let hi = hex_value(s.byte(i)) ?? return .None
+    let lo = hex_value(s.byte(i + 1)) ?? return .None
+    .Some((hi * 16 + lo).to_u8())
+}
+
+pub fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && hex_pair(s, i + 1) is .Some(b) && b != 0 {
+            out.push_byte(b)
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The file a Map Local rule serves for `u`. Captured parts of the URL can never lead outside the
+/// folder the rule names.
+pub fn Rule.local_target(r: Rule, u: Url) -> Option<LocalTarget> {
+    let caps = r.captures(u) ?? return .None
+    let to = r.to.trim()
+    if to.is_empty() { return .None }
+    let clean: Vec<str> = []
+    for c in caps {
+        let q = std.text.find(c, "?") ?? c.len()
+        let decoded = percent_decode(c[0..q])
+        let rel = safe_relative(decoded)
+        if decoded.ends_with("/") && !rel.is_empty() { rel.push("/") }
+        clean.push(rel)
+    }
+    if to.contains("*") { return .Some(LocalTarget { path: fill(to, clean), rest: "" }) }
+    let rest: str = if clean.is_empty() { "" } else { clean[clean.len() - 1].clone() }
+    .Some(LocalTarget { path: to, rest })
+}
+
+/// Whether `host` is covered by one of `patterns`, where `*.a.test` also covers `a.test`.
+pub fn host_listed(patterns: Vec<str>, host: str) -> bool {
+    for p in patterns {
+        let pat = lower(p.trim())
+        if pat.is_empty() { continue }
+        if glob(pat, host).is_some() { return true }
+        if pat.starts_with("*.") && pat[2..] == host { return true }
+    }
+    false
+}
+
+/// Whether any enabled rule could apply to some URL on `host`, so its HTTPS must be opened even
+/// when the real server is unreachable.
+pub fn rules_name_host(rules: Vec<Rule>, host: str, port: u64) -> bool {
+    let u = Url { tls: true, host: host.clone(), port, path: "/" }
+    for r in rules {
+        if !r.enabled { continue }
+        let pat = lower_origin(whole_site(r.from))
+        if pat.starts_with("http://") { continue }
+        let start: u64 = match try std.text.find(pat, "://") { .Ok(i) => i + 3, .Err(_) => 0 }
+        let slash = std.text.find_from(pat, "/", start) ?? pat.len()
+        if glob(pat[start..slash], u.authority()).is_some() { return true }
+    }
+    false
+}

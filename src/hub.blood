@@ -1,0 +1,178 @@
+/// What the engine and the window share: the recorded traffic, the rules and the switches.
+namespace detour
+
+/// Bytes of each body kept for display. The rest still flows through untouched.
+pub const BODY_KEEP: u64 = 4194304
+const MAX_FLOWS: u64 = 5000
+const MAX_KEPT: u64 = 536870912
+
+@derive(Copy, Eq, Show)
+pub enum FlowState { Active, Done, Failed }
+
+/// One request, or one tunnel that was passed along unread.
+pub struct Flow {
+    pub id: u64
+    pub at: std.time.Timestamp
+    pub started_ns: u64
+    pub method: str
+    pub url: str
+    pub host: str
+    pub path: str
+    pub tls: bool
+    /// Encrypted bytes passed along; there is nothing to show inside.
+    pub tunnel: bool = false
+    pub state: FlowState = .Active
+    pub status: u64 = 0
+    /// What the proxy did to it, or why it failed.
+    pub note: str = ""
+    pub mapped: bool = false
+    pub req_head: str = ""
+    pub req_body: std.bytes.Bytes
+    pub req_size: u64 = 0
+    pub res_head: str = ""
+    pub res_body: std.bytes.Bytes
+    pub res_size: u64 = 0
+    pub took_ms: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub port: u64 = 9090
+    /// Open HTTPS with the proxy's own certificate.
+    pub decrypt: bool = false
+    /// Hosts whose HTTPS is never opened.
+    pub skip_hosts: Vec<str> = []
+    pub rules: Vec<Rule> = []
+}
+
+/// What the Mac itself is set to, as last seen by the helper.
+pub struct MacState {
+    pub proxy_on: bool = false
+    pub trusted: bool = false
+    pub busy: bool = false
+    pub rev: u64 = 0
+    /// The outcome of the last job, worth showing.
+    pub message: str = ""
+    /// The last job didn't work, and `message` says why.
+    pub failed: bool = false
+}
+
+pub struct Hub {
+    pub mac: MacState
+    pub flows: Vec<Flow>
+    pub next_id: u64
+    pub settings: Settings
+    pub recording: bool
+    /// Goes up on every change to `flows`, so the window redraws only when it must.
+    pub rev: u64
+    /// Raw requests waiting to be sent again.
+    pub repeats: Vec<std.bytes.Bytes>
+    pub stop: bool
+    /// Why the engine isn't running, or the empty string.
+    pub engine_error: str
+    priv kept: u64
+}
+
+pub fn Hub.new(move settings: Settings) -> Hub {
+    Hub { mac: MacState {}, flows: [], next_id: 1, settings, recording: true, rev: 0, repeats: [], stop: false, engine_error: "", kept: 0 }
+}
+
+/// Position of flow `id`. Ids rise without gaps, so this needs no search.
+pub fn Hub.index_of(h: Hub, id: u64) -> Option<u64> {
+    if h.flows.is_empty() { return .None }
+    let first = h.flows[0].id
+    if id < first || id - first >= h.flows.len() { return .None }
+    .Some(id - first)
+}
+
+/// Records a new flow and returns its id, or 0 while recording is paused.
+pub fn Hub.begin(mut h: Hub, move f: Flow) -> u64 {
+    if !h.recording { return 0 }
+    if h.flows.len() >= MAX_FLOWS || h.kept > MAX_KEPT {
+        h.drop_oldest(std.num.max(h.flows.len() / 10, 1))
+    }
+    let id = h.next_id
+    h.next_id += 1
+    f.id = id
+    h.flows.push(move f)
+    h.rev += 1
+    id
+}
+
+priv fn Hub.drop_oldest(mut h: Hub, n: u64) {
+    let kept: Vec<Flow> = []
+    let old = std.mem.replace(mut h.flows, [])
+    let i: u64 = 0
+    h.kept = 0
+    for f in move old {
+        if i >= n {
+            h.kept += f.req_body.len() + f.res_body.len()
+            kept.push(move f)
+        }
+        i += 1
+    }
+    h.flows = kept
+}
+
+pub fn Hub.clear(mut h: Hub) {
+    h.flows = []
+    h.kept = 0
+    h.rev += 1
+}
+
+pub fn Hub.finish(mut h: Hub, id: u64, state: FlowState, note: str, now_ns: u64) {
+    let i = h.index_of(id) ?? return
+    if h.flows[i].state != .Active { return }
+    h.flows[i].state = state
+    if !note.is_empty() { h.flows[i].note = note.clone() }
+    h.flows[i].took_ms = (now_ns - std.num.min(now_ns, h.flows[i].started_ns)) / 1000000
+    h.kept += h.flows[i].req_body.len() + h.flows[i].res_body.len()
+    h.rev += 1
+}
+
+/// Feeds body bytes to `b`, keeping what the flow has room for. Returns how many belong to the body.
+pub fn Hub.feed(mut h: Hub, id: u64, request: bool, mut b: Body, d: [u8]) -> u64 {
+    match h.index_of(id) {
+        .Some(i) => {
+            h.rev += 1
+            if request {
+                let n = b.feed(d, mut h.flows[i].req_body, BODY_KEEP)
+                h.flows[i].req_size = b.size
+                n
+            } else {
+                let n = b.feed(d, mut h.flows[i].res_body, BODY_KEEP)
+                h.flows[i].res_size = b.size
+                n
+            }
+        }
+        .None => {
+            let none = std.bytes.Bytes.new()
+            b.feed(d, mut none, 0)
+        }
+    }
+}
+
+/// The recorded request as bytes that can be sent again, or `None` when it can't be repeated whole.
+pub fn Flow.replay(f: Flow) -> Option<std.bytes.Bytes> {
+    if f.tunnel || f.req_head.is_empty() || f.req_size > f.req_body.len() { return .None }
+    let raw = std.bytes.of_str(f.req_head)
+    let .Ready(h) = parse_head(raw) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${f.method} ${f.url} HTTP/1.1\r\n")
+    for x in h.headers {
+        if same_name(x.name, "content-length") || same_name(x.name, "transfer-encoding") || same_name(x.name, "expect") { continue }
+        if same_name(x.name, "connection") || same_name(x.name, "proxy-connection") { continue }
+        out.push_str("${x.name}: ${x.value}\r\n")
+    }
+    if f.req_body.len() > 0 { out.push_str("Content-Length: ${f.req_body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(f.req_body)
+    .Some(out)
+}
+
+/// One line about a finished flow, for the terminal.
+pub fn Flow.line(f: Flow) -> str {
+    let code: str = if f.tunnel { "---" } else if f.state == .Failed { "ERR" } else { "${f.status}" }
+    let note: str = if f.note.is_empty() { "" } else { "  [${f.note}]" }
+    "$code ${f.method} ${f.url} ${f.res_size}B ${f.took_ms}ms$note"
+}

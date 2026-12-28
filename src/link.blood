@@ -1,0 +1,185 @@
+/// One side of a connection: a non-blocking socket, with or without TLS on top.
+namespace detour
+
+/// Bytes held for a slow reader before the proxy stops reading from the other side.
+pub const HIGH: u64 = 262144
+
+pub linear enum Tls {
+    Plain
+    Server(tls.ServerHandshake)
+    Client(tls.TlsHandshake)
+    Open(tls.Session)
+    Dead
+}
+
+pub linear struct Link {
+    /// The socket, or -1 for a side that isn't there.
+    pub fd: i32
+    pub tls: Tls
+    /// Bytes as they came off the socket, and as they'll go onto it.
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64
+    /// Decrypted bytes ready to use.
+    pub inp: std.bytes.Bytes
+    pub eof: bool
+    pub broken: bool
+    /// Why TLS stopped, for messages.
+    pub why: str
+    /// What the poller watches now: 1 reads, 2 writes, 3 both.
+    pub watched: u8
+}
+
+pub fn Link.new(fd: i32) -> Link {
+    Link {
+        fd, tls: .Plain, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0
+        inp: std.bytes.Bytes.new(), eof: false, broken: false, why: "", watched: 0
+    }
+}
+
+pub fn Link.is_open(l: Link) -> bool { l.fd >= 0 && !l.eof && !l.broken }
+pub fn Link.pending(l: Link) -> u64 { l.tx.len() - l.sent }
+pub fn Link.secured(l: Link) -> bool { l.tls is .Open(_) }
+
+priv fn drop_tls(move t: Tls) {
+    match move t {
+        .Server(hs) => { let _ = tls.ServerHandshake.abort(move hs) }
+        .Client(hs) => { let _ = tls.TlsHandshake.abort(move hs) }
+        .Open(s) => tls.Session.abort(move s)
+        .Plain => {}
+        .Dead => {}
+    }
+}
+
+pub fn Link.set_tls(mut l: Link, move t: Tls) { drop_tls(std.mem.replace(mut l.tls, move t)) }
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, tls, .. } = move l
+    drop_tls(move tls)
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+/// Turns received bytes into usable ones, moving a handshake along if there is one.
+pub fn Link.open_records(mut l: Link) {
+    match move std.mem.replace(mut l.tls, .Dead) {
+        .Plain => {
+            l.set_tls(.Plain)
+            if l.inp.is_empty() { std.mem.swap(mut l.inp, mut l.rx) } else { l.inp.push_bytes(l.rx); l.rx.clear() }
+        }
+        .Server(hs) => {
+            match try tls.ServerHandshake.step(move hs, mut l.rx, mut l.tx) {
+                .Ok(tls.ServerProgress.NeedMore { hs }) => l.set_tls(.Server(move hs))
+                .Ok(tls.ServerProgress.Established { session, .. }) => { l.set_tls(.Open(move session)); l.read_session() }
+                .Err(e) => { l.why = "$e"; l.broken = true }
+            }
+        }
+        .Client(hs) => {
+            match try tls.TlsHandshake.step(move hs, mut l.rx, mut l.tx) {
+                .Ok(tls.Progress.NeedMore { hs }) => l.set_tls(.Client(move hs))
+                .Ok(tls.Progress.Established { session, .. }) => { l.set_tls(.Open(move session)); l.read_session() }
+                .Err(e) => { l.why = "$e"; l.broken = true }
+            }
+        }
+        .Open(s) => { l.set_tls(.Open(move s)); l.read_session() }
+        .Dead => l.rx.clear()
+    }
+}
+
+priv fn Link.read_session(mut l: Link) {
+    match move std.mem.replace(mut l.tls, .Dead) {
+        .Open(s) => {
+            let going = true
+            while going {
+                match try s.open(mut l.rx, mut l.inp, mut l.tx) {
+                    .Ok(.NeedMore) => going = false
+                    .Ok(.PeerClosed) => { l.eof = true; going = false }
+                    .Ok(_) => {}
+                    .Err(e) => { l.why = "$e"; l.broken = true; going = false }
+                }
+            }
+            l.set_tls(.Open(move s))
+        }
+        other => l.set_tls(move other)
+    }
+}
+
+/// Reads what the socket has, up to a fair share. Returns whether anything changed.
+pub fn Link.pump_in(mut l: Link) -> bool needs { std.sys.Net } {
+    if !l.is_open() { return false }
+    let moved = false
+    let fd = std.os.from_raw(l.fd)
+    for _ in 0..4u64 {
+        if l.eof || l.broken || l.inp.len() >= HIGH { break }
+        let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut l.rx, 65536)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if !would_block(kind) { l.broken = true; l.why = "connection lost"; moved = true }
+                .None
+            }
+        }
+        let .Some(got) = n else { break }
+        moved = true
+        if got == 0 { l.eof = true } else { l.open_records() }
+    }
+    let _ = std.os.into_raw(move fd)
+    moved
+}
+
+pub fn would_block(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock => true
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
+/// Queues `d`, encrypting it when this side uses TLS. A side with no socket swallows it.
+pub fn Link.write(mut l: Link, d: [u8]) {
+    if l.fd < 0 || l.broken || d.len() == 0 { return }
+    match move std.mem.replace(mut l.tls, .Dead) {
+        .Plain => { l.set_tls(.Plain); l.tx.push_bytes(d) }
+        .Open(s) => {
+            l.tx.reserve(tls.sealed_len(d.len()))
+            if s.seal(d, mut l.tx) is .Err(_) { l.broken = true }
+            l.set_tls(.Open(move s))
+        }
+        other => l.set_tls(move other)
+    }
+}
+
+/// Sends queued bytes until done or the socket is full. Returns whether any went out.
+pub fn Link.flush(mut l: Link) -> bool needs { std.sys.Net } {
+    if l.fd < 0 { l.tx.clear(); l.sent = 0; return false }
+    if l.pending() == 0 { return false }
+    let start = l.sent
+    let fd = std.os.from_raw(l.fd)
+    while l.sent < l.tx.len() {
+        let n: u64 = try { std.sys.Net.send_from(fd, l.tx, l.sent)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !would_block(kind) { l.broken = true }
+                0
+            }
+        }
+        if n == 0 { break }
+        l.sent += n
+    }
+    let _ = std.os.into_raw(move fd)
+    let moved = l.sent > start
+    if l.broken || l.sent == l.tx.len() { l.tx.clear(); l.sent = 0 } else if l.sent > 1048576 { l.tx.consume(l.sent); l.sent = 0 }
+    moved
+}
+
+/// Says goodbye properly: a TLS close, then the end of the write side.
+pub fn Link.finish_writes(mut l: Link) {
+    match move std.mem.replace(mut l.tls, .Dead) {
+        .Open(s) => tls.Session.close_notify(move s, mut l.tx)
+        other => l.set_tls(move other)
+    }
+}
+
+/// Ends the write side of the socket itself.
+pub fn Link.end_writes(l: Link) needs { std.sys.Net } {
+    if l.fd < 0 { return }
+    let fd = std.os.from_raw(l.fd)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+}

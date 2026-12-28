@@ -1,0 +1,148 @@
+/// Turns recorded heads and bodies into lines of text for the window.
+namespace detour
+
+/// Decoded text longer than this is cut for display.
+const SHOW_MAX: u64 = 8388608
+
+/// Undoes the body's `Content-Encoding`. `None` when it is damaged, cut short or unknown.
+pub fn decoded(head: str, body: [u8]) -> Option<Vec<u8>> {
+    let coding = lower(header_of(head, "content-encoding"))
+    if coding.is_empty() || coding == "identity" { return .Some(body.to_vec()) }
+    if coding == "gzip" || coding == "x-gzip" {
+        return match move try std.compress.gzip.decompress(body, SHOW_MAX) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    if coding == "br" {
+        return match move try brotli.decompress(body, SHOW_MAX) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    if coding == "zstd" {
+        return match move try std.compress.zstd.decompress(body, SHOW_MAX) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    if coding == "deflate" {
+        let o = std.compress.deflate.Options { max_out: SHOW_MAX }
+        // Servers send both forms under this name.
+        if (try std.compress.deflate.inflate_zlib(body, o)) is .Ok(b) { return .Some(b.clone()) }
+        return match move try std.compress.deflate.inflate_raw(body, SHOW_MAX) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    .None
+}
+
+/// The first value of header `name` in a recorded head, or the empty string.
+pub fn header_of(head: str, name: str) -> str {
+    let first = true
+    for line in head.split("\n") {
+        if first { first = false; continue }
+        let colon = std.text.find(line, ":") ?? continue
+        if same_name(line[0..colon].trim(), name) { return cut(line, colon + 1, line.len()).trim() }
+    }
+    ""
+}
+
+/// Whether `b` reads as text: valid UTF-8 without control bytes in its first few kilobytes.
+priv fn is_text(b: [u8]) -> bool {
+    let n = std.num.min(b.len(), 4096)
+    for i in 0..n {
+        let c = b[i]
+        if c < 32 && c != 9 && c != 10 && c != 13 { return false }
+    }
+    // A character may be cut at the end of the kept bytes.
+    let end = b.len()
+    let back: u64 = 0
+    while back < 4 && back < end {
+        if (try std.text.from_utf8_slice(b[0..end - back])).is_ok() { return true }
+        back += 1
+    }
+    b.len() == 0
+}
+
+const HEX: str = "0123456789abcdef"
+
+priv fn hex_line(b: [u8], at: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(80)
+    for s in 0..8u64 { out.push_byte(HEX.byte((at >> (28 - s * 4)) & 15)) }
+    out.push_str("  ")
+    for i in 0..16u64 {
+        if at + i < b.len() {
+            let c = b[at + i].to_u64()
+            out.push_byte(HEX.byte(c >> 4))
+            out.push_byte(HEX.byte(c & 15))
+            out.push_byte(' ')
+        } else { out.push_str("   ") }
+        if i == 7 { out.push_byte(' ') }
+    }
+    out.push_byte(' ')
+    for i in 0..16u64 {
+        if at + i >= b.len() { break }
+        let c = b[at + i]
+        out.push_byte(if c >= 32 && c < 127 { c } else { '.' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Adds `text` to `out`, one entry per line, folding lines longer than `cols` characters.
+pub fn push_lines(mut out: Vec<str>, text: str, cols: u64) {
+    let wide = std.num.max(cols, 20)
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { cut(raw, 0, raw.len() - 1) } else { raw.clone() }
+        let from: u64 = 0
+        while line.len() - from > wide {
+            // Fold between characters, never inside one.
+            let to = from + wide
+            while to > from + 1 && (line.byte(to) & 0xc0) == 0x80 { to -= 1 }
+            out.push(cut(line, from, to))
+            from = to
+        }
+        out.push(cut(line, from, line.len()))
+    }
+}
+
+/// The body as lines: decoded text, JSON laid out with one value per line, or a hex dump.
+pub fn body_lines(mut out: Vec<str>, head: str, body: [u8], size: u64, cols: u64) {
+    if size == 0 { return }
+    out.push("")
+    if body.len() < size { out.push("[only the first ${body.len()} of $size bytes were kept]") }
+    let coding = header_of(head, "content-encoding")
+    let plain: Vec<u8> = match move decoded(head, body) {
+        .Some(b) => move b
+        .None => {
+            out.push("[could not undo the \"$coding\" encoding; showing the raw bytes]")
+            body.to_vec()
+        }
+    }
+    if is_text(plain) {
+        let text = std.text.from_utf8_lossy(plain)
+        if lower(header_of(head, "content-type")).contains("json") && plain.len() <= 2097152 {
+            if (try std.json.format_pretty(text)) is .Ok(p) { text = p.clone() }
+        }
+        push_lines(mut out, text, cols)
+        return
+    }
+    let shown = std.num.min(plain.len(), 262144)
+    let at: u64 = 0
+    while at < shown {
+        out.push(hex_line(plain, at))
+        at += 16
+    }
+    if shown < plain.len() { out.push("[${plain.len() - shown} more bytes not shown]") }
+}
+
+priv fn quoted(s: str) -> str {
+    let q = s.replace("'", "'\\''")
+    "'$q'"
+}
+
+/// The request as a `curl` command that can be pasted into a terminal.
+pub fn Flow.curl(f: Flow) -> str {
+    let out = "curl ${quoted(f.url)}"
+    if f.method != "GET" { out.push(" -X ${quoted(f.method)}") }
+    let first = true
+    for raw in f.req_head.split("\n") {
+        if first { first = false; continue }
+        let line = raw.trim()
+        let colon = std.text.find(line, ":") ?? continue
+        let name = line[0..colon]
+        if same_name(name, "host") || same_name(name, "content-length") || same_name(name, "connection") || same_name(name, "proxy-connection") || same_name(name, "transfer-encoding") { continue }
+        out.push(" -H ${quoted(line)}")
+    }
+    if f.req_body.len() > 0 && is_text(f.req_body) { out.push(" --data-binary ${quoted(std.text.from_utf8_lossy(f.req_body))}") }
+    out
+}

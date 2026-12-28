@@ -1,0 +1,71 @@
+/// The certificate authority that lives on this Mac, and the per-site certificates it signs.
+namespace detour
+
+pub const CA_NAME: str = "Detour CA"
+
+pub struct Ca {
+    pub der: Vec<u8>
+    pub key: [u8; 32]
+    /// One key serves every site certificate; it never leaves memory.
+    pub leaf_key: [u8; 32]
+}
+
+@derive(Show, Eq)
+pub struct Fault { pub text: str }
+
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { Fault } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault { text: "the system gave no random bytes" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+/// A positive, nonzero serial number.
+priv fn serial() -> [u8; 16] needs { std.sys.Random } fails { Fault } {
+    let r = random32()?
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = r[i] }
+    out[0] = (out[0] & 0x3f) | 0x40
+    out
+}
+
+/// A usable P-256 key. A random value is out of range about once in four billion tries.
+pub fn random_key() -> [u8; 32] needs { std.sys.Random } fails { Fault } {
+    loop {
+        let k = random32()?
+        if (try tls.p256_pkcs8(k)).is_ok() { return k }
+        continue
+    }
+}
+
+priv fn days(now: std.time.Timestamp, n: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: now.ns + n * 86400000000000 }
+}
+
+pub fn Ca.create(now: std.time.Timestamp) -> Ca needs { std.sys.Random } fails { Fault } {
+    let key = random_key()?
+    let sn = serial()?
+    let der = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: CA_NAME, key, serial: sn
+            validity: tls.CertValidity { not_before: days(now, -1), not_after: days(now, 3650) }
+        })?
+    } catch { e => fail Fault { text: "could not create the certificate: $e" } }
+    Ca { der, key, leaf_key: random_key()? }
+}
+
+/// A TLS server that answers as `host`. Apple platforms refuse site certificates that last longer
+/// than 398 days.
+pub fn Ca.server_for(ca: Ca, host: str, now: std.time.Timestamp) -> tls.TlsServer needs { std.sys.Random } fails { Fault } {
+    let sn = serial()?
+    let validity = tls.CertValidity { not_before: days(now, -1), not_after: days(now, 365) }
+    let leaf = try { tls.cert_leaf_p256(host, validity, ca.der, ca.key, ca.leaf_key, sn)? } catch {
+        e => fail Fault { text: "no certificate for $host: $e" }
+    }
+    try {
+        let id = tls.ServerIdentity { chain: [leaf, ca.der.clone()], key: tls.ServerKey.p256(ca.leaf_key)?, names: [] }
+        let ids: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+        ids.push_linear(move id)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: ids, fallback: .Some(0), alpn: ["http/1.1"] })?
+    } catch { e => fail Fault { text: "no certificate for $host: $e" } }
+}

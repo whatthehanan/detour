@@ -8,7 +8,7 @@ Detour is written in [Blood](https://blood-lang.org) and draws its own native wi
 
 ![Detour's list of requests, with the reply to one of them open below](docs/images/traffic.png)
 
-[Install](#install) · [Quick start](#quick-start) · [Features](#features) · [User guide](docs/guide.md) · [Limits](#limits) · [Contributing](CONTRIBUTING.md)
+[Website](https://detour-proxy.pages.dev/) · [Install](#install) · [Quick start](#quick-start) · [Features](#features) · [User guide](docs/guide.md) · [Limits](#limits) · [Contributing](CONTRIBUTING.md)
 
 > [!WARNING]
 > Detour is young, and Blood's TLS library is unaudited. Use HTTPS decryption for debugging only, and switch it off when you are done. [SECURITY.md](SECURITY.md) says what to expect.
